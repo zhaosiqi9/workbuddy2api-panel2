@@ -93,6 +93,8 @@ jobs:
           mkdir -p "$HERMES_HOME"
           # 仓里的技能装进 CI 的 Hermes（humanize 讲怎么写人话，AutoBot 写 PR 正文前会读它）
           mkdir -p "$HERMES_HOME/skills" && cp -r "$GITHUB_WORKSPACE/.github/autobot-skills/." "$HERMES_HOME/skills/"
+          # 项目专属记忆：与 skills 同款，仓里维护、CI 每次重建；不含维护者个人的 MEMORY/USER
+          mkdir -p "$HERMES_HOME/memories" && cp "$GITHUB_WORKSPACE/.github/autobot-memories/"*.md "$HERMES_HOME/memories/"
           python3 - <<'PY'
           import os
           m = os.environ["LLM_MODEL"]
@@ -129,10 +131,19 @@ jobs:
             -d "{\"model\":\"$LLM_MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}],\"max_tokens\":4}")
           echo "HTTP $code"; head -c 400 /tmp/probe.json; echo
           [ "$code" = "200" ] || { echo "网关不可用：$LLM_BASE_URL / $LLM_MODEL"; exit 1; }
-          # agent 走流式；流式挂住时会静默等到超时，一个字都不打印
-          stream=$(curl -sN -m 60 -X POST "$LLM_BASE_URL/chat/completions" \
-            -H "Authorization: Bearer $LLM_API_KEY" -H 'Content-Type: application/json' \
-            -d "{\"model\":\"$LLM_MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}],\"stream\":true,\"max_tokens\":4}" | head -c 300)
+          # agent 走流式；流式挂住时会静默等到超时，一个字都不打印。
+          # 网关排队时首个 data: 会晚到（实测 90s 内只有 `: keepalive`），一次慢就判死会
+          # 白烧一整片，所以探三次；预算与非流式探活同档。
+          stream=""
+          for try in 1 2 3; do
+            stream=$(curl -sN -m 90 -X POST "$LLM_BASE_URL/chat/completions" \
+              -H "Authorization: Bearer $LLM_API_KEY" -H 'Content-Type: application/json' \
+              -d "{\"model\":\"$LLM_MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}],\"stream\":true,\"max_tokens\":4}" \
+              -w '\nTTFB=%{time_starttransfer}s total=%{time_total}s\n' | head -c 300)
+            case "$stream" in *data:*) break;; esac
+            echo "流式第 $try 次没有 data:（$(echo "$stream" | tr '\n' ' ')），20s 后重试"
+            [ "$try" = 3 ] || sleep 20
+          done
           echo "流式: $stream"
           case "$stream" in *data:*) ;; *) echo "流式无输出，agent 会一直挂着"; exit 1;; esac
 
