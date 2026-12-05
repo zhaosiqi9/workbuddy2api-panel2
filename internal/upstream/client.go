@@ -964,11 +964,19 @@ type Client struct {
 
 	// ChatHTTP 聊天 SSE 专用 client：无总时长上限（Timeout=0），首字节由
 	// Transport.ResponseHeaderTimeout 约束，流中空闲由 IdleTimeout 约束。
-	// 与 HTTP 共享同一个 *http.Transport 实例，连接池不重复。
+	// 与 HTTP 共享同一个基座 *http.Transport；按凭据派生的池见 connPools。
 	ChatHTTP *http.Client
+
+	// connPools 按账号凭据隔离的出站连接池（见 connpool.go）。
+	// nil 或关闭时回落 HTTP/ChatHTTP 自带的基座 Transport。
+	connPools *credPools
 
 	// HeaderTimeout 聊天 SSE 首字节前（响应头）超时；<=0 表示未设置（回落 HTTP.Timeout）。
 	HeaderTimeout time.Duration
+	// ModelHeaderTimeout 按模型覆盖 HeaderTimeout（键为裸模型名，可带 realm: 前缀）。
+	// 只在启动时注入；Transport 的 ResponseHeaderTimeout 置 0，由请求级定时器统一裁决，
+	// 否则「慢模型配 600s」会先被全局 300s 掐掉，配置等于没生效。
+	ModelHeaderTimeout map[string]time.Duration
 	// IdleTimeout 聊天 SSE 流中空闲超时；<=0 表示禁用空闲监控。
 	IdleTimeout time.Duration
 
@@ -1106,7 +1114,8 @@ func New() *Client {
 	tr.DialTLSContext = newTLSDialer(d, nil, TLSFingerprintNode)
 	c := &Client{
 		HTTP:           &http.Client{Timeout: 120 * time.Second, Transport: tr},
-		ChatHTTP:       &http.Client{Timeout: 0, Transport: tr}, // 无总时长；首字节由 ResponseHeaderTimeout 管
+		ChatHTTP:       &http.Client{Timeout: 0, Transport: tr},
+		connPools:      newCredPools(tr), // 无总时长；首字节由 ResponseHeaderTimeout 管
 		TLSFingerprint: TLSFingerprintNode,
 		dialer:         d,
 		// ChatBaseCN 取官方桌面端的 endpoint（product.json），不是备选入口
@@ -1167,6 +1176,41 @@ func (c *Client) chatHTTP() *http.Client {
 		return c.ChatHTTP
 	}
 	return c.HTTP
+}
+
+// SetModelHeaderTimeouts 注入按模型的首字节超时表（键可带 realm: 前缀，启动时归一化）。
+// 只保留正值；空表 = 全部回落 HeaderTimeout。
+func (c *Client) SetModelHeaderTimeouts(m map[string]time.Duration) {
+	out := make(map[string]time.Duration, len(m))
+	for k, v := range m {
+		if v > 0 {
+			out[normalizeModelKey(k)] = v
+		}
+	}
+	c.ModelHeaderTimeout = out
+}
+
+// normalizeModelKey 把 "cn:glm-5.3-flash" / "GLM-5.3-Flash" 归一成 "glm-5.3-flash"。
+func normalizeModelKey(model string) string {
+	s := strings.ToLower(strings.TrimSpace(model))
+	for _, prefix := range []string{"cn:", "global:"} {
+		if strings.HasPrefix(s, prefix) {
+			return strings.TrimPrefix(s, prefix)
+		}
+	}
+	return s
+}
+
+// HeaderTimeoutFor 该模型的首字节上限：按模型覆盖优先，否则全局 HeaderTimeout。
+// 恒返回正值——请求路径用 AfterFunc，0 会立刻触发，必须给兜底。
+func (c *Client) HeaderTimeoutFor(model string) time.Duration {
+	if d, ok := c.ModelHeaderTimeout[normalizeModelKey(model)]; ok && d > 0 {
+		return d
+	}
+	if c.HeaderTimeout > 0 {
+		return c.HeaderTimeout
+	}
+	return 300 * time.Second
 }
 
 // defaultGlobalBase 缺省 global base（config 未覆盖、且 auth 文件未写 domain 时的兜底）。
@@ -1818,7 +1862,30 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 		reqCtx, cancel := context.WithCancel(ctx)
 		req = req.WithContext(reqCtx)
 		doStart := time.Now()
+		// 按模型的首字节上限：Transport 的 ResponseHeaderTimeout 已置 0（见 main.go），
+		// 由这里的请求级定时器裁决，才能做到「慢模型 600s、快模型 240s」而不是一刀切。
+		hdrTimeout := c.HeaderTimeoutFor(meta.Model)
+		var hdrFired atomic.Bool
+		hdrTimer := time.AfterFunc(hdrTimeout, func() {
+			hdrFired.Store(true)
+			cancel()
+		})
 		resp, err := c.do(req, a, true)
+		// 先停表再判：Do 返回与 Stop 之间定时器可能刚好触发，此时 body 已被 cancel，
+		// 即使拿到了「成功」响应也不能交给下游（会得到一条立即断掉的流）。
+		if !hdrTimer.Stop() && hdrFired.Load() {
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			cancel()
+			if timing != nil {
+				timing.Do += max(time.Since(doStart), time.Nanosecond)
+			}
+			herr := fmt.Errorf("header timeout after %s (model=%s)", hdrTimeout, meta.Model)
+			log.Printf("ERR: [upstream] chat_stream acct=%s: %v", logfmt.Label(a.UID, a.Nickname), herr)
+			roundTripCloseIdle(c.chatHTTP().Transport)
+			return nil, 0, nil, herr
+		}
 		if timing != nil {
 			timing.Do += max(time.Since(doStart), time.Nanosecond)
 		}

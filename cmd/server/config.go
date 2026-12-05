@@ -291,8 +291,20 @@ type Config struct {
 		TLSFingerprint string `json:"tls_fingerprint"`
 		// HeaderTimeoutSeconds 聊天 SSE 首字节前（响应头）上限；<=0 回落 TimeoutSeconds。
 		HeaderTimeoutSeconds int `json:"header_timeout_seconds"`
+		// ModelHeaderTimeoutSeconds 按模型覆盖首字节上限（秒）。键可带 realm: 前缀
+		// （"cn:glm-5.3-flash"）也可写裸名；命中优先于 header_timeout_seconds。
+		// 用途：慢推理模型给 600s，快模型压到 240s，坏号/坏节点更早换，不搞一刀切。
+		ModelHeaderTimeoutSeconds map[string]int `json:"model_header_timeout_seconds"`
 		// IdleTimeoutSeconds 聊天 SSE 流中空闲上限（活跃吐数据续命不掐）；<=0 回落默认 300。
 		IdleTimeoutSeconds int `json:"idle_timeout_seconds"`
+		// ConnPoolPerCredential 按账号凭据隔离出站连接池（默认 true）。
+		// 上游在一条 TCP/TLS 连接上先后看到两个 Authorization 就是跨账号关联线索，
+		// 与「每账号一台设备」的指纹口径冲突。关掉即回落单池（改动前行为）。
+		ConnPoolPerCredential *bool `json:"conn_pool_per_credential"`
+		// ConnPoolMaxIdentities 派生池数量上限，0 = 不限；超限按最久未用淘汰。
+		ConnPoolMaxIdentities int `json:"conn_pool_max_identities"`
+		// ConnPoolIdleSeconds 派生池空转淘汰秒数，0 = 不按时间淘汰。
+		ConnPoolIdleSeconds int `json:"conn_pool_idle_seconds"`
 		// UserAgent 出站 User-Agent 显式覆盖（非空时全路径生效，优先于默认三段式）。
 		// 全部出站请求生效：chat/refresh/checkin/balance/report/travel/FetchModels。
 		// 默认值已对齐官方 WorkBuddy 桌面形态（三段式），用户仍可配完全自定义值改写。
@@ -590,6 +602,20 @@ type Config struct {
 		// 只对 6004 生效；11102/11101/普通 429/5xx 都不降级。
 		// 缺省 nil = 不降级（对老配置零影响）。
 		ModelFallback map[string]string `json:"model_fallback"`
+
+		// QuotaScanEnabled 主动配额扫描开关。**默认 false**：这是真计费请求
+		// （每条线一次最小对话），不是免费探测，必须运维显式 opt-in。
+		// 热生效（SetQuotaScanInterval），不进 restartRequiredFields。
+		QuotaScanEnabled bool `json:"quota_scan_enabled"`
+		// QuotaScanIntervalMinutes 扫描周期，默认 360（6 小时），合法区间 30~10080。
+		// 比额度重置周期更密没有收益：满的线在重置前扫多少次都是满的。
+		QuotaScanIntervalMinutes int `json:"quota_scan_interval_minutes"`
+		// QuotaScanBatch 每轮最多发几条。串行 + 间隔，别和真实请求抢上游。
+		QuotaScanBatch int `json:"quota_scan_batch"`
+		// QuotaScanModels 要盯的模型白名单；空 = 用每个账号近期实测过的模型。
+		QuotaScanModels []string `json:"quota_scan_models"`
+		// QuotaScanMaxFails 连续失败几次推到下一周期（不再短退避）。
+		QuotaScanMaxFails int `json:"quota_scan_max_fails"`
 	} `json:"pool"`
 
 	SessionSticky struct {
@@ -932,11 +958,21 @@ func Default() *Config {
 	c.Pool.CostExploreInterval = "30m"
 	// 窗口用量调度默认 1h（issue #112：热点号降权，把流量摊给闲置号）；"0" 关停。
 	c.Pool.BalanceWindow = "1h"
+	// 主动配额扫描默认关闭：每条线都要真发一次对话，是计费行为，必须显式开。
+	c.Pool.QuotaScanEnabled = false
+	c.Pool.QuotaScanIntervalMinutes = 360
+	c.Pool.QuotaScanBatch = 4
+	c.Pool.QuotaScanMaxFails = 3
 	c.SessionSticky.Enabled = true
 	c.SessionSticky.TTL = "30m"
 	c.SessionSticky.GCInterval = "5m"
 	// 每会话保留 3 个候选号（暖号复用）；超长不钉默认关（0）。
 	c.SessionSticky.HistoryDepth = 3
+	// 连接池按凭据隔离默认开启：这是身份隔离的一部分，不是性能调优。
+	connPoolOn := true
+	c.Upstream.ConnPoolPerCredential = &connPoolOn
+	c.Upstream.ConnPoolMaxIdentities = 512
+	c.Upstream.ConnPoolIdleSeconds = 300
 	c.SessionSticky.MaxMessages = 0
 	c.Admin.AuditFile = "./data/admin_audit.log"
 	c.Alerting.IntervalSeconds = 30
@@ -1523,6 +1559,17 @@ func (c *Config) normalize() error {
 	if c.Upstream.HeaderTimeoutSeconds <= 0 {
 		c.Upstream.HeaderTimeoutSeconds = c.Upstream.TimeoutSeconds
 	}
+	if len(c.Upstream.ModelHeaderTimeoutSeconds) > 0 {
+		clean := make(map[string]int, len(c.Upstream.ModelHeaderTimeoutSeconds))
+		for k, v := range c.Upstream.ModelHeaderTimeoutSeconds {
+			key := strings.ToLower(strings.TrimSpace(k))
+			if key == "" || v <= 0 || v > 3600 {
+				return fmt.Errorf("upstream.model_header_timeout_seconds[%q]: 须为 1..3600 秒", k)
+			}
+			clean[key] = v
+		}
+		c.Upstream.ModelHeaderTimeoutSeconds = clean
+	}
 	if c.Upstream.IdleTimeoutSeconds <= 0 {
 		c.Upstream.IdleTimeoutSeconds = 300
 	}
@@ -1647,6 +1694,21 @@ func (c *Config) normalize() error {
 // 悄悄按 max 跑，用户无从判断策略是否生效。thinking.model_defaults 的 val 为
 // "" 或 "inherit" 表示「不覆盖」（等价于删除该键），用于面板「恢复全局默认」；
 // val 可以是 off（该模型在网关侧固定关闭思考），全局 default_effort 不允许 off。
+// ModelHeaderTimeoutDurations 把按模型的首字节秒表转成 duration 表。
+// 键在 normalize() 里已归一为小写裸名/带前缀形式，这里直接透传。
+func (c *Config) ModelHeaderTimeoutDurations() map[string]time.Duration {
+	if len(c.Upstream.ModelHeaderTimeoutSeconds) == 0 {
+		return nil
+	}
+	out := make(map[string]time.Duration, len(c.Upstream.ModelHeaderTimeoutSeconds))
+	for k, v := range c.Upstream.ModelHeaderTimeoutSeconds {
+		if v > 0 {
+			out[k] = time.Duration(v) * time.Second
+		}
+	}
+	return out
+}
+
 func (c *Config) normalizeThinking() error {
 	c.Thinking.DefaultEffort = strings.ToLower(strings.TrimSpace(c.Thinking.DefaultEffort))
 	if c.Thinking.DefaultEffort == "" {
