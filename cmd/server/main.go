@@ -127,6 +127,22 @@ func main() {
 		}
 	}
 
+	// 升级后新增的配置项在旧 config.json 里是看不见的（运行时已按默认值生效，
+	// 但用户翻文件不知道有这个开关，issue #341）。只补缺的键，已有值不动。
+	if loadedFrom != "" {
+		if added, ferr := FillMissingConfigKeys(loadedFrom); ferr != nil {
+			log.Printf("[config] 补齐新配置项失败（不影响运行）：%v", ferr)
+		} else if len(added) > 0 {
+			// 补齐数量可能几十个，整行打出来没人看：只列前 8 个，其余在文件里。
+			show, suffix := added, ""
+			if len(show) > 8 {
+				show, suffix = show[:8], " …"
+			}
+			log.Printf("[config] config.json 已补齐 %d 个新配置项（值取默认）：%s%s",
+				len(added), strings.Join(show, ", "), suffix)
+		}
+	}
+
 	auths, err := auth.LoadDir(cfg.AuthDir)
 	if err != nil {
 		log.Fatalf("load auths: %v", err)
