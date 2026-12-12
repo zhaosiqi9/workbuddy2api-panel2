@@ -746,6 +746,104 @@ func TestAggregateEmptyStreamError(t *testing.T) {
 	}
 }
 
+// TestAggregateErrorFrameIsTypedError 非流式聚合遇到「HTTP 200 流内业务错误帧」
+// 且零产出时必须返回 *StreamFrameError（交 handler 换号），而不是 200 空成功。
+func TestAggregateErrorFrameIsTypedError(t *testing.T) {
+	cases := []struct {
+		name     string
+		raw      string
+		wantKind ErrKind
+		wantMsg  string
+	}{
+		{
+			name:     "标准 error 帧 6004",
+			raw:      "data: {\"error\":{\"message\":\"rate limited\",\"code\":6004}}\n\ndata: [DONE]\n\n",
+			wantKind: ErrSoftRate,
+			wantMsg:  "rate limited",
+		},
+		{
+			name:     "顶层 code/msg 11140",
+			raw:      "data: {\"code\":11140,\"msg\":\"request illegal\",\"requestId\":\"req-1\"}\n\ndata: [DONE]\n\n",
+			wantKind: ErrAccountFault,
+			wantMsg:  "request illegal",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			resp, err := Aggregate(strings.NewReader(c.raw))
+			var fe *StreamFrameError
+			if !errors.As(err, &fe) {
+				t.Fatalf("err=%v want *StreamFrameError (resp=%v)", err, resp)
+			}
+			if got := fe.Kind(); got != c.wantKind {
+				t.Errorf("Kind()=%v want %v (payload=%s)", got, c.wantKind, fe.Payload)
+			}
+			if !strings.Contains(fe.Payload, c.wantMsg) {
+				t.Errorf("Payload=%q 应包含原文 %q", fe.Payload, c.wantMsg)
+			}
+			var obj map[string]any
+			if json.Unmarshal([]byte(fe.Payload), &obj) != nil || obj["error"] == nil {
+				t.Errorf("Payload 必须是标准 error 帧: %q", fe.Payload)
+			}
+		})
+	}
+}
+
+// TestAggregateErrorFrameAfterContentKeepsContent 已经产出过正文的流里出现错误帧，
+// 不能把已生成内容判死——客户端应拿到正文，而不是换号重来。
+func TestAggregateErrorFrameAfterContentKeepsContent(t *testing.T) {
+	raw := "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n" +
+		"data: {\"error\":{\"message\":\"late quota error\",\"code\":6004}}\n\n" +
+		"data: [DONE]\n\n"
+	resp, err := Aggregate(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("已产出正文的流不应报错: %v", err)
+	}
+	msg := resp["choices"].([]any)[0].(map[string]any)["message"].(map[string]any)
+	if msg["content"] != "hi" {
+		t.Fatalf("content=%q want hi", msg["content"])
+	}
+}
+
+// TestStreamRoleFrameThenErrorVetoes 上游先发 role-only 帧、再发额度错误帧：
+// role 帧没有内容，写出去就把响应头交了，错误帧只能以 200 透传。修法是把它暂存，
+// 窗口延到首个可见产出——所以这里必须零字节否决，交上层换号。
+func TestStreamRoleFrameThenErrorVetoes(t *testing.T) {
+	raw := "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n" +
+		"data: {\"error\":{\"message\":\"rate limited\",\"code\":6004}}\n\n" +
+		"data: [DONE]\n\n"
+	rec := httptest.NewRecorder()
+	err := Stream(rec, strings.NewReader(raw))
+	var hv *HeadVetoError
+	if !errors.As(err, &hv) {
+		t.Fatalf("err=%v want *HeadVetoError", err)
+	}
+	if !strings.Contains(hv.Payload, "6004") {
+		t.Fatalf("Payload=%q 应带上错误帧原文", hv.Payload)
+	}
+	if body := rec.Body.String(); body != "" {
+		t.Fatalf("role 帧不得先写出（否决必须零字节），实际：%q", body)
+	}
+}
+
+// TestStreamRoleFrameFlushedBeforeContent role 帧被暂存后要随首个可见产出按原顺序
+// 补发：客户端先看到 role、再看到正文，顺序不能反。
+func TestStreamRoleFrameFlushedBeforeContent(t *testing.T) {
+	raw := "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n" +
+		"data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"你好\"}}]}\n\n" +
+		"data: [DONE]\n\n"
+	rec := httptest.NewRecorder()
+	if err := Stream(rec, strings.NewReader(raw)); err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	body := rec.Body.String()
+	roleAt := strings.Index(body, `"role":"assistant"`)
+	contentAt := strings.Index(body, "你好")
+	if roleAt < 0 || contentAt < 0 || roleAt > contentAt {
+		t.Fatalf("role 帧应在正文之前写出（roleAt=%d contentAt=%d）：\n%s", roleAt, contentAt, body)
+	}
+}
+
 // TestStreamEmptyFramesCase 覆盖流式空流检测：尚未写出字节的形态走首帧否决
 // （零字节 + HeadVetoError，交上层换号）；已经写过注释行、响应头已提交的形态
 // 只能旧兜底——写 error 帧（error 字段存活）+ 恰好一个 [DONE]。
@@ -1351,5 +1449,87 @@ func TestStreamWithoutMarkupRepairIsUnchanged(t *testing.T) {
 	}
 	if base.Body.String() != disabled.Body.String() {
 		t.Fatalf("未声明 tools 时输出被改动\nbase=%s\ngot =%s", base.Body.String(), disabled.Body.String())
+	}
+}
+
+// TestEmptyCompletion 伪流式的「空完成」判据：零正文/零推理/零工具且 finish_reason=stop
+// 才算；finish_reason=length 是截断语义，不归这里管（续写层负责）。
+func TestEmptyCompletion(t *testing.T) {
+	choice := func(msg map[string]any, finish string) map[string]any {
+		return map[string]any{"choices": []any{map[string]any{"message": msg, "finish_reason": finish}}}
+	}
+	cases := []struct {
+		name string
+		resp map[string]any
+		want bool
+	}{
+		{"无 choices", map[string]any{}, true},
+		{"无 message", map[string]any{"choices": []any{map[string]any{"finish_reason": "stop"}}}, true},
+		{"空 message + stop", choice(map[string]any{}, "stop"), true},
+		{"只有空正文", choice(map[string]any{"content": "  "}, "stop"), true},
+		{"有正文", choice(map[string]any{"content": "hi"}, "stop"), false},
+		{"只有推理", choice(map[string]any{"reasoning_content": "think"}, "stop"), false},
+		{"有工具调用", choice(map[string]any{"tool_calls": []any{map[string]any{"id": "c1"}}}, "stop"), false},
+		{"length 截断", choice(map[string]any{}, "length"), false},
+	}
+	for _, c := range cases {
+		if got := EmptyCompletion(c.resp); got != c.want {
+			t.Errorf("%s: EmptyCompletion=%v want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// TestSynthesizeStreamSingleTerminal 伪流式合成帧的顺序与收尾唯一性：
+// role → reasoning_content → content → tool_calls → 终态（带 usage）→ [DONE]，
+// 恰好一个 finish_reason、恰好一个 [DONE]，model 按 WithModelEcho 回显。
+func TestSynthesizeStreamSingleTerminal(t *testing.T) {
+	resp := map[string]any{
+		"id":      "cmpl-1",
+		"model":   "up-model",
+		"created": float64(123),
+		"choices": []any{map[string]any{
+			"index": 0,
+			"message": map[string]any{
+				"role":              "assistant",
+				"reasoning_content": "think",
+				"content":           "hello",
+				"tool_calls": []any{map[string]any{"id": "call-1", "type": "function",
+					"function": map[string]any{"name": "f", "arguments": "{}"}}},
+			},
+			"finish_reason": "tool_calls",
+		}},
+		"usage": map[string]any{"prompt_tokens": float64(1), "completion_tokens": float64(2), "total_tokens": float64(3)},
+	}
+	rec := httptest.NewRecorder()
+	if err := SynthesizeStream(rec, resp, WithModelEcho("alias-model")); err != nil {
+		t.Fatalf("SynthesizeStream: %v", err)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "text/event-stream" {
+		t.Fatalf("Content-Type=%q", ct)
+	}
+	body := rec.Body.String()
+	if n := strings.Count(body, "data: [DONE]"); n != 1 {
+		t.Fatalf("[DONE] 出现 %d 次，应恰好 1 次:\n%s", n, body)
+	}
+	if n := strings.Count(body, `"finish_reason":"tool_calls"`); n != 1 {
+		t.Fatalf("终态 finish_reason 出现 %d 次，应恰好 1 次:\n%s", n, body)
+	}
+	order := []string{`"role":"assistant"`, `"reasoning_content":"think"`, `"content":"hello"`, `"tool_calls"`, `"finish_reason":"tool_calls"`}
+	last := -1
+	for _, frag := range order {
+		at := strings.Index(body, frag)
+		if at < 0 {
+			t.Fatalf("缺少片段 %s:\n%s", frag, body)
+		}
+		if at <= last {
+			t.Fatalf("片段 %s 顺序不对:\n%s", frag, body)
+		}
+		last = at
+	}
+	if !strings.Contains(body, `"usage":{"completion_tokens":2`) {
+		t.Fatalf("终态帧缺 usage:\n%s", body)
+	}
+	if strings.Contains(body, `"model":"up-model"`) {
+		t.Fatalf("WithModelEcho 未生效:\n%s", body)
 	}
 }

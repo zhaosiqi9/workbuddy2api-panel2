@@ -175,6 +175,14 @@ type Panel struct {
 	modelsCacheAt time.Time
 	modelsCache   *modelsCacheEntry
 
+	// convMu/convCache* 对话归集的短 TTL 缓存。归集要读整个归档（上限 100MB），
+	// 面板却是秒级轮询；没有缓存等于每轮都把归档读一遍。键含窗口与 limit，
+	// TTL 见 usageConversations。
+	convMu       sync.Mutex
+	convCacheKey string
+	convCacheAt  time.Time
+	convCache    *reqlog.ConversationReport
+
 	// 任务中心执行队列（taskcenter.go）。
 	queueOnce sync.Once
 	q         *queueState
@@ -340,6 +348,8 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/api/accounts/export", p.accountsExport)
 	p.mux.HandleFunc("POST /panel/api/accounts/add_apikey", p.addAPIKey)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/revive", p.accountRevive)
+	// 只解冷却（可选 {"model":"..."} 只解一个模型），不碰 disabled/paused/熔断（上游 #687）。
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/clear_cooldown", p.accountClearCooldown)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/disable", p.accountDisable)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/pause", p.accountPause)
 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/resume", p.accountResume)
@@ -380,9 +390,13 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/api/tasks/live", p.tasksLive)
 	p.mux.HandleFunc("GET /panel/api/usage", p.usage)
 	p.mux.HandleFunc("POST /panel/api/usage/save", p.usageSave)
+	// 对话级积分归集：一次对话花了多少（只读，扫请求归档，受归档保留期限制）。
+	p.mux.HandleFunc("GET /panel/api/usage/conversations", p.usageConversations)
 	p.mux.HandleFunc("GET /panel/api/model_probes", p.modelProbes)
 	p.mux.HandleFunc("GET /panel/api/config", p.getConfig)
 	p.mux.HandleFunc("POST /panel/api/config", p.saveConfig)
+	// 客户端接入：只生成「路径 + 片段」，不写盘（面板可能在容器里，碰不到客户端机器）。
+	p.mux.HandleFunc("GET /panel/api/agent_config", p.agentConfig)
 	p.mux.HandleFunc("POST /panel/api/model_hidden", p.setModelHidden)
 	p.mux.HandleFunc("POST /panel/api/model_effort", p.setModelEffort)
 	p.mux.HandleFunc("GET /panel/api/update", p.updateStatus)
@@ -1180,6 +1194,31 @@ func (p *Panel) accountRevive(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+// accountClearCooldown 只解冷却：body 可选 {"model":"glm-5.3"}，给了就只删该模型
+// 的冷却条目；不给则清整个冷却域（账号级 until + 全部模型条目）。
+//
+// 与 accountRevive 的分工是刻意的：revive 是「无条件恢复」（含 disabled / paused /
+// 熔断），本入口只碰冷却，解一个模型的 6004 不该把禁用号顺带放回池子。
+func (p *Panel) accountClearCooldown(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	if _, ok := p.cfg.Pool.Status(uid); !ok {
+		writeErr(w, http.StatusNotFound, "account not found")
+		return
+	}
+	var req struct {
+		Model string `json:"model"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&req) // 空 body / 非法 JSON 按「清整个冷却域」处理
+	}
+	// 面板展示的模型名可能是 routeModel 形态（"global:xxx"），而 modelCooldowns
+	// 的键是裸名（handler.applyErrorPolicy 写入前 SplitRealmPrefix 过）。
+	_, model := upstream.SplitRealmPrefix(strings.TrimSpace(req.Model))
+	p.cfg.Pool.ClearCooldown(uid, model)
+	log.Printf("panel: clear_cooldown uid=%s model=%q（人工解冷却，不动禁用/暂停/熔断）", uid, model)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "model": model})
+}
+
 // accountDisable 人工禁用（不再参与选号，需面板 revive 或重登恢复）。
 func (p *Panel) accountDisable(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
@@ -1712,6 +1751,58 @@ func (p *Panel) usageSave(w http.ResponseWriter, r *http.Request) {
 	}
 	p.cfg.Usage.Save()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// convCacheTTL 对话归集缓存的存活时间。面板 5 秒轮询一次，而归集要按文件从新到旧
+// 读归档（默认预算 32MB）；缓存把「每轮一次全量扫描」压成「TTL 内最多一次」。
+const convCacheTTL = 5 * time.Second
+
+// usageConversations 返回按会话键归集的用量：一次对话花了多少。
+//
+// 只读、扫请求归档，受归档保留期与扫描预算限制（见 reqlog.Conversations）。
+// limit 默认 50、最大 200；支持 account / model / from / to 过滤，与 request_logs
+// 同口径。归档关闭时 enabled=false + 空列表：前端据此显示「不可用」，而不是
+// 「没有对话」。
+func (p *Panel) usageConversations(w http.ResponseWriter, r *http.Request) {
+	if p.cfg.RequestLog == nil {
+		writeErr(w, http.StatusNotImplemented, "request logger not available")
+		return
+	}
+	q := r.URL.Query()
+	limit := 50
+	if v := q.Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	// 缓存键用原始查询串而不是解析后的时间：解析会丢掉「非法参数」与「没给参数」
+	// 的区别，两者归一到同一份结果没问题，但缓存键跟着解析值走会多算/少算。
+	cacheKey := strings.Join([]string{
+		strconv.Itoa(limit), q.Get("account"), q.Get("model"), q.Get("from"), q.Get("to"),
+	}, "\x00")
+	p.convMu.Lock()
+	if p.convCache != nil && p.convCacheKey == cacheKey && time.Since(p.convCacheAt) < convCacheTTL {
+		rep := *p.convCache
+		p.convMu.Unlock()
+		writeJSON(w, http.StatusOK, rep)
+		return
+	}
+	p.convMu.Unlock()
+
+	rep, err := p.cfg.RequestLog.Conversations(reqlog.Filter{
+		Account: q.Get("account"),
+		Model:   q.Get("model"),
+		From:    parseTimeParam(q.Get("from")),
+		To:      parseTimeParam(q.Get("to")),
+	}, limit)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	p.convMu.Lock()
+	p.convCache, p.convCacheKey, p.convCacheAt = &rep, cacheKey, time.Now()
+	p.convMu.Unlock()
+	writeJSON(w, http.StatusOK, rep)
 }
 
 // packages 返回全部账号的积分包构成，供「积分构成」视图对比。

@@ -3,7 +3,9 @@
 package pool
 
 import (
+	"context"
 	"log"
+	"math/rand/v2"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -91,11 +93,22 @@ type Pool struct {
 	// 加权时余额掉几分与烧掉百万 token 在权重上几乎无差别，热点号会一路烧到 6004
 	// 限额而同期其他号闲置。软降权，不排除（保底/优先级/占比仍是硬语义，不受它影响）。
 	balanceWindow time.Duration
+	// dailyCreditLimit 每账号每日积分预算（SetDailyCreditLimit 注入；0 = 关闭）。
+	// 按账号累计当日 usage.credit（跨模型），到线即把该号排除出选号——上游额度是
+	// 按账号算的，整池闸拦不住「一个号被烧穿、其他号还闲着」。
+	dailyCreditLimit float64
 	// maxInFlight 单账号最大在途请求数；0 = 不限（租约关闭）。
 	maxInFlight int
 	// maxInFlightGlobal global 域单账号在途上限分档（WAF 403 修复 P1-1：global 域
 	// WAF 风控更紧，压低并发）；0 = 未设置，回落 maxInFlight（不分档，零回归）。
 	maxInFlightGlobal int
+	// dispatch 账号级出站节拍（SetDispatchGate 注入；gap/jitter 均 0 = 关闭）。
+	// 读路径在 DispatchWait 里取 p.mu 读锁拿快照。
+	dispatch dispatchGate
+	// dispatchMu 只保护 entry.dispatchAt（出站节拍时间戳）。独立一把锁而不是复用
+	// p.mu：do() 在每个出站请求上都会被调用，且任何「已持 p.mu 再发 HTTP」的路径
+	// 都会和这里形成锁序死锁，独立锁把两者彻底隔开。
+	dispatchMu sync.Mutex
 	// reserveCredits 保留积分阈值（SetReserveCredits 注入；0 = 关闭）。余额已知
 	// （creditsTotal > 0）且 credits <= 阈值 的账号停止接单——仍在池中、照常跑定时
 	// 任务（签到/猫猫旅行本身赚积分），充值后自动恢复。上游余额耗尽会发提醒短信，
@@ -104,6 +117,10 @@ type Pool struct {
 	// reserveByRealm 按域覆盖 reserveCredits（issue #147；键 "cn"/"global"）。
 	// nil/空表 = 全部回落全局阈值。
 	reserveByRealm map[string]int64
+	// reserveByUID 账号级覆盖（uid → 阈值，0 = 该号允许用到 0；对应上游 #68）。
+	// 优先级 uid > reserveByRealm > reserveCredits；nil/空表 = 全部回落。
+	// 不落 state.json——config 是事实源，重启由 main 重新注入。
+	reserveByUID map[string]int64
 	// modelQuotaSkipPercent 上游 usage.quota 的「已用百分比」阈值（#305，0 = 关闭）。
 	// 达到阈值就把该 (账号, 模型) 停车到窗口重置时刻——比等 6004 撞墙早一步。
 	modelQuotaSkipPercent int
@@ -294,6 +311,24 @@ func (p *Pool) reserveThreshold(realm string) int64 {
 	return p.reserveCredits
 }
 
+// SetReserveCreditsByUID 注入账号级保留积分覆盖（uid → 阈值）。
+// 0 是合法值（该号允许烧到 0，用于「指定号清仓、其他号留底」）；
+// 负值由 config 归一化剔除，等价于未配置。
+func (p *Pool) SetReserveCreditsByUID(m map[string]int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.reserveByUID = m
+}
+
+// reserveThresholdFor 该账号实际生效的保留积分阈值：账号级覆盖 > 按域 > 全局。
+// 调用方须持锁。
+func (p *Pool) reserveThresholdFor(e *entry) int64 {
+	if v, ok := p.reserveByUID[e.a.UID]; ok {
+		return v
+	}
+	return p.reserveThreshold(e.a.Realm())
+}
+
 // SetPreferExpiring 注入最早到期优先路由开关与快过期窗口（main 从 config 解析后调用）。
 // window <= 0 = 未注入 → 紧迫度退回旧的固定倍率（不引入梯度），便于嵌入方/单测保持旧行为。
 func (p *Pool) SetPreferExpiring(enabled bool, window time.Duration) {
@@ -440,6 +475,96 @@ func (p *Pool) inFlightLimit(e *entry) int {
 		return p.maxInFlightGlobal
 	}
 	return p.maxInFlight
+}
+
+// dispatchGate 账号级出站节拍参数快照（SetDispatchGate 注入；gap 与 jitter 均为 0 = 关闭）。
+type dispatchGate struct {
+	gap     time.Duration // 同一账号两次出站的最小间隔
+	jitter  time.Duration // 在 gap 上叠加的随机抖动上限（含端点）
+	maxWait time.Duration // 单次最多排队多久；0 = 不限
+}
+
+// SetDispatchGate 注入账号级出站节拍；负值一律钳 0（0 = 该项关闭/不限）。
+// 热生效：面板保存 config 后下一次出站即按新值。只做「整形」不做「限额」：
+// 排队超过 maxWait 时放弃节拍直接出站，不新增失败路径，也不改变冷却/熔断判定。
+func (p *Pool) SetDispatchGate(gap, jitter, maxWait time.Duration) {
+	if gap < 0 {
+		gap = 0
+	}
+	if jitter < 0 {
+		jitter = 0
+	}
+	if maxWait < 0 {
+		maxWait = 0
+	}
+	p.mu.Lock()
+	p.dispatch = dispatchGate{gap: gap, jitter: jitter, maxWait: maxWait}
+	p.mu.Unlock()
+}
+
+// DispatchWait 按账号级出站节拍等待，返回本次实际等待时长（0 = 未等待）。
+//
+// 关闭（gap/jitter 均 0）、uid 为空、账号已不在池中时立即返回 0。
+// 调用点（upstream.Client.do）不持有 p.mu：本函数只短暂取读锁拿快照。
+func (p *Pool) DispatchWait(ctx context.Context, uid string) time.Duration {
+	if uid == "" {
+		return 0
+	}
+	p.mu.RLock()
+	e, ok := p.byUID[uid]
+	g := p.dispatch
+	rnd := p.randInt64N
+	p.mu.RUnlock()
+	if !ok || (g.gap <= 0 && g.jitter <= 0) {
+		return 0
+	}
+	if rnd == nil {
+		rnd = rand.Int64N
+	}
+	wait := p.reserveDispatch(e, time.Now(), g, rnd)
+	if wait <= 0 {
+		return 0
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	start := time.Now()
+	select {
+	case <-t.C:
+		return time.Since(start)
+	case <-ctx.Done():
+		return time.Since(start) // 客户端已断连：槽位不回收，最坏浪费一个间隔
+	}
+}
+
+// reserveDispatch 在 dispatchMu 下预约本账号的下一个出站槽位，返回需要等待的时长。
+// 纯内存、不睡眠，便于用固定 now 做确定性测试。
+//
+// 「先预约再睡」而不是「出站完再记时间」：并发请求各自领走连续槽位，不会因为同一
+// 瞬间都看到同一个时间戳而一起放行。e.dispatchAt 只由本函数在 dispatchMu 下读写；
+// 它与 entry 同生命周期，账号被移除后指针随 GC 回收，不需要额外的清理表。
+func (p *Pool) reserveDispatch(e *entry, now time.Time, g dispatchGate, rnd func(int64) int64) time.Duration {
+	step := g.gap
+	if g.jitter > 0 {
+		step += time.Duration(rnd(int64(g.jitter) + 1)) // [0, jitter]，含端点
+	}
+	p.dispatchMu.Lock()
+	defer p.dispatchMu.Unlock()
+	slot := e.dispatchAt
+	if slot.Before(now) {
+		slot = now
+	}
+	wait := slot.Sub(now)
+	if g.maxWait > 0 && wait > g.maxWait {
+		// 排队已超过上限：放弃本轮节拍直接出站，并从 now 重新起算，
+		// 避免后面的请求继续排在一串已经作废的槽位后面。
+		e.dispatchAt = now.Add(step)
+		return 0
+	}
+	e.dispatchAt = slot.Add(step)
+	return wait
 }
 
 // SetStore 注入池状态快照镜像（redisstore.Store）。nil 表示不镜像（纯本地恢复）。

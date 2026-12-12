@@ -980,6 +980,12 @@ type Client struct {
 	// IdleTimeout 聊天 SSE 流中空闲超时；<=0 表示禁用空闲监控。
 	IdleTimeout time.Duration
 
+	// BeforeDispatch 出站节拍钩子：真正发出请求前按账号 uid 调用一次（main 注入
+	// pool.DispatchWait）。nil = 不节流；实现必须尊重 ctx 且不得 panic。
+	// 返回实际等待时长，调用方忽略（仅供诊断）。挂在 do() 上，因此一次覆盖全部
+	// 账号感知出站点。
+	BeforeDispatch func(ctx context.Context, uid string) time.Duration
+
 	// TLSFingerprint 出站 ClientHello 指纹档位："node"（默认，复刻官方
 	// Node/OpenSSL 形态）或 "go"（crypto/tls 原生，排障/回滚用）。
 	// 空值等价 "node"。用 SetTLSFingerprint 改，别直接赋值——直接赋值不会
@@ -1070,6 +1076,15 @@ type Client struct {
 
 	ChatBaseCN    string
 	BillingBaseCN string
+	// BillingFallbackCN CN billing 域的备用主机序列，顺序即重试顺序；空 = 不做换域
+	// （测试与自建 base 的默认形态，单请求行为逐字不变）。
+	//
+	// 为什么需要：网关按 JWT 的 iss 分流，个别账号在**主域**回 401、换到同族另一个域
+	// 直接 200（上游 docs/workbuddy.md §五；本仓现场见 IsGatewayUnauthorized 注释里
+	// 「同 token /v3/config 200、/v2/* 全 401」与 #215「billing 恒 401、chat 仍可用」）。
+	// 只在 401 时用，且仅 realm=cn（global 的主机按账号 domain 决定，无实测证据，不猜）。
+	// 代价：真·死号在 billing 维护调用上多打 1-2 次（只在排程/维护路径，不在 chat 热路径）。
+	BillingFallbackCN []string
 	// WebBaseCN 官网（workbuddy.cn）域：部分「任务领奖」类接口只在此域提供
 	// （Web 成长中心用；CLI 域 copilot.tencent.com 的同名路径返回 400）。
 	WebBaseCN string
@@ -1137,7 +1152,11 @@ func New() *Client {
 		// 按「以最新客户端为准」改为与客户端一致；需要退回旧口径时用
 		// config `cn.billing_base` 显式覆盖（见 cmd/server/config.go）。
 		BillingBaseCN: "https://www.workbuddy.cn",
-		WebBaseCN:     "https://www.workbuddy.cn",
+		// CN billing 的换域候选默认**空**：那是把用户 token 发到另一台官方主机，
+		// 不替运维决定。需要时用 config `cn.billing_fallback` 显式开，顺序即重试顺序。
+		// 只在 realm=cn 且主域「401 + session 失效」时才会走到（见 report.go billingBases）。
+		BillingFallbackCN: nil,
+		WebBaseCN:         "https://www.workbuddy.cn",
 		// GlobalEnabled 缺省 true（与 config global.enabled 缺省 true 一致；纯 CN 部署行为不变：
 		// CN 账号恒判 cn，global base 只在 realm=global 的账号上被使用）。
 		GlobalEnabled: true,

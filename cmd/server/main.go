@@ -168,16 +168,19 @@ func main() {
 	p.SetBreaker(cfg.Pool.BreakerThreshold, cfg.BreakerCooldownDur, cfg.BreakerCooldownMaxD)
 	p.SetMaxInFlight(cfg.Pool.MaxInFlight)
 	p.SetMaxInFlightGlobal(cfg.Pool.MaxInFlightGlobal) // global 域 WAF 风控分档（P1-1）
+	p.SetDispatchGate(cfg.MinDispatchIntervalDur, cfg.MinDispatchJitterDur, cfg.DispatchMaxWaitDur)
 	p.SetDegrade(cfg.Pool.DegradeThreshold, cfg.DegradeCooldownDur, cfg.DegradeCooldownMaxD)
 	p.SetSoftRateMax(cfg.SoftRateMaxDur)                 // 软冷却指数退避封顶（soft_rate_max，默认 2h）
 	p.SetCostExploreInterval(cfg.CostExploreIntervalDur) // costTier 探索窗口（issue #136，默认 30m；0 关停）
 	p.SetBalanceWindow(cfg.BalanceWindowDur)             // 窗口用量调度（issue #112，默认 1h；0 关停）
+	p.SetDailyCreditLimit(cfg.Pool.DailyCreditLimit)     // 每账号每日积分预算（0 = 关闭）
 	p.SetCreditFloor(cfg.Pool.CreditFloor)               // 积分保底（默认 0 = 关闭）
 	p.SetCreditFloorMaxRate(cfg.Pool.CreditFloorMaxRate) // 保底兜底的目录倍率上限（0 = 严格模式）
 	p.SetWeights(cfg.Pool.IdleWeightPerHour, cfg.Pool.IdleWeightMax)
 	p.SetModelQuotaSkipPercent(cfg.Pool.ModelQuotaSkipPercent) // 模型 24h 窗口已用百分比阈值（0 = 关闭）
 	p.SetReserveCredits(*cfg.Pool.ReserveCredits)              // 保留积分：余额低于阈值停止接单（0 = 关闭，缺省 10）
 	p.SetReserveCreditsByRealm(cfg.Pool.ReserveCreditsByRealm)
+	p.SetReserveCreditsByUID(cfg.Pool.ReserveCreditsByUID) // 账号级覆盖（#68）：空表 = 不启用
 	p.SetPreferExpiring(cfg.Pool.PreferExpiring, cfg.ExpiringSoonDur)
 	p.SetAccountPriority(cfg.Pool.AccountPriority) // 账号优先级/占比（issue #62）：空表 = 不启用
 	p.SetAccountShare(cfg.Pool.AccountShare)
@@ -213,6 +216,10 @@ func main() {
 	}
 
 	up := upstream.New()
+
+	// 账号级出站节拍：do() 每次出站前按 uid 预约间隔（pool 的 DispatchWait）。
+	// 方法值读的是 Pool 当前快照，热重载不需要重新赋值。
+	up.BeforeDispatch = p.DispatchWait
 
 	// 出站 ClientHello 指纹档位：默认 node（复刻官方 Node/OpenSSL 的 JA3/JA4）。
 	// 配 go 才退回 crypto/tls 原生形态——唯一用途是指纹导致握手异常时紧急回滚。
@@ -481,6 +488,8 @@ func main() {
 		ModelAliases:     livecfg.NormalizeModelAliases(cfg.Models.Aliases),
 		// 裸名域偏好（issue #320）：默认空 = 裸名固定走 cn（现状零变化）。
 		BareRealm: cfg.Models.BareRealm,
+		// 模型路由（models.routes，对齐上游 #20）：默认空 = 不路由。
+		ModelRoutes: cfg.Models.Routes,
 		// 统计层模型别名归并（默认关）：开关字段本身热生效，见下面 SetAliasMerge。
 		MergeAliasesInUsage: cfg.Models.MergeAliasesInUsage,
 		// 入站 IP 黑名单（security.ip_blacklist，issue #244）：命中即在入口 403。
@@ -703,6 +712,8 @@ func main() {
 		ModelsAllowed: cfg.Models.Allowed,
 		// 模型映射原始条目（issue #30）；同上，运行期以 livecfg 快照为准。
 		ModelsAliases: cfg.Models.Aliases,
+		// 模型路由原始条目（models.routes）；同上，运行期以 livecfg 快照为准。
+		ModelsRoutes: cfg.Models.Routes,
 		// 入站 IP 黑名单原始条目（security.ip_blacklist，issue #244）；同上。
 		IPBlacklist:    cfg.Security.IPBlacklist,
 		AdminEnabled:   cfg.Admin.Enabled,
@@ -716,9 +727,13 @@ func main() {
 		CacheLowRate:     cfg.Budget.CacheLowRate,
 		// 入站请求体 OOM 护栏 + 11140 连坐暂停（两处都只在启动时读，改完需重启）。
 		MaxPayloadBytes: cfg.Server.MaxPayloadBytes,
+		// 大请求体图片整形（默认关闭；WB2A_SHAPE_MAX_BYTES 开启）。
+		Shape:           server.ShapeOptionsFromEnv(),
 		RestrictionHold: time.Duration(cfg.Upstream.RestrictionHoldSeconds) * time.Second,
 		// 等上游首帧期间的 SSE 注释帧间隔（server.head_keepalive，缺省 1.5s）。
 		HeadKeepalive: cfg.HeadKeepaliveDur,
+		// 伪流式：先聚合再合成 SSE，流内断流/空完成可换号（server.pseudo_stream，缺省关）。
+		PseudoStream: cfg.Server.PseudoStream,
 		// 6020/6021 渠道排队：网关内先等一轮（features.busy_retry / busy_wait_seconds）。
 		BusyRetry:   cfg.Features.BusyRetry,
 		BusyWaitMax: time.Duration(cfg.Features.BusyWaitSeconds) * time.Second,
@@ -1165,6 +1180,8 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		ModelAliases:     livecfg.NormalizeModelAliases(newCfg.Models.Aliases),
 		// 裸名域偏好热生效（issue #320）：面板保存即重建快照。
 		BareRealm: newCfg.Models.BareRealm,
+		// 模型路由热生效：面板保存即重建快照。
+		ModelRoutes: newCfg.Models.Routes,
 		// 统计层模型别名归并开关（聚合时读快照，保存即生效）。
 		MergeAliasesInUsage: newCfg.Models.MergeAliasesInUsage,
 		// 入站 IP 黑名单（issue #244）：面板保存即热生效。
@@ -1198,10 +1215,12 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	p.SetBreaker(newCfg.Pool.BreakerThreshold, newCfg.BreakerCooldownDur, newCfg.BreakerCooldownMaxD)
 	p.SetMaxInFlight(newCfg.Pool.MaxInFlight)
 	p.SetMaxInFlightGlobal(newCfg.Pool.MaxInFlightGlobal)
+	p.SetDispatchGate(newCfg.MinDispatchIntervalDur, newCfg.MinDispatchJitterDur, newCfg.DispatchMaxWaitDur)
 	p.SetDegrade(newCfg.Pool.DegradeThreshold, newCfg.DegradeCooldownDur, newCfg.DegradeCooldownMaxD)
 	p.SetSoftRateMax(newCfg.SoftRateMaxDur)
 	p.SetCostExploreInterval(newCfg.CostExploreIntervalDur) // costTier 探索窗口热生效（0 关停）
 	p.SetBalanceWindow(newCfg.BalanceWindowDur)             // 窗口用量调度热生效（0 关停）
+	p.SetDailyCreditLimit(newCfg.Pool.DailyCreditLimit)     // 每日预算热生效（0 = 关闭）
 	// 主动配额扫描周期热生效：0 = 关闭。开关本身要重启（要建/销毁状态机），
 	// 周期与批量只改节流，随时可改。
 	if newCfg.Pool.QuotaScanEnabled {
@@ -1217,6 +1236,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	p.SetModelQuotaSkipPercent(newCfg.Pool.ModelQuotaSkipPercent) // 窗口百分比阈值热生效（0 = 关闭）
 	p.SetReserveCredits(*newCfg.Pool.ReserveCredits)              // 保留积分热生效（0 = 关闭，缺省 10）
 	p.SetReserveCreditsByRealm(newCfg.Pool.ReserveCreditsByRealm) // 按域覆盖热生效（issue #147）
+	p.SetReserveCreditsByUID(newCfg.Pool.ReserveCreditsByUID)     // 账号级覆盖热生效（#68）
 	p.SetAccountPriority(newCfg.Pool.AccountPriority)             // 账号优先级/占比热生效（issue #62）
 	p.SetAccountShare(newCfg.Pool.AccountShare)
 	p.SetStrategy(newCfg.Pool.SelectionStrategy) // 选号策略热生效
@@ -1260,8 +1280,14 @@ func applyCNChatBase(up *upstream.Client, cfg *Config) {
 	if cfg.CN.ChatBase != "" {
 		up.ChatBaseCN = cfg.CN.ChatBase
 	}
+	if len(cfg.CN.BillingFallback) > 0 {
+		up.BillingFallbackCN = cfg.CN.BillingFallback
+	}
 	if cfg.CN.BillingBase != "" {
 		up.BillingBaseCN = cfg.CN.BillingBase
+		// 运维显式指定了 billing base（自建/反代）时关掉换域：备用域是官方站点，
+		// 不能让用户的 token 被发到没被选中的主机上。放在 fallback 之后，后者被覆盖。
+		up.BillingFallbackCN = nil
 	}
 }
 
@@ -1290,9 +1316,11 @@ func restartRequiredFields(current, next *Config) []string {
 	changed("upstream.device_token_file", current.Upstream.DeviceTokenFile, next.Upstream.DeviceTokenFile)
 	changed("upstream.passthrough_ip", current.Upstream.PassthroughIP, next.Upstream.PassthroughIP)
 	changed("features.three_d_auto_token", current.Features.ThreeDAutoToken, next.Features.ThreeDAutoToken)
-	// cn.chat_base / cn.billing_base 同样只在装配期写进上游 client（请求路径并发读取，不做热改）。
+	// cn.chat_base / cn.billing_base / cn.billing_fallback 同样只在装配期写进上游
+	// client（请求路径并发读取，不做热改）。
 	changed("cn.chat_base", current.CN.ChatBase, next.CN.ChatBase)
 	changed("cn.billing_base", current.CN.BillingBase, next.CN.BillingBase)
+	changed("cn.billing_fallback", fmt.Sprint(current.CN.BillingFallback), fmt.Sprint(next.CN.BillingFallback))
 	changed("global.enabled", current.Global.Enabled, next.Global.Enabled)
 	changed("global.chat_base", current.Global.ChatBase, next.Global.ChatBase)
 	changed("global.billing_base", current.Global.BillingBase, next.Global.BillingBase)

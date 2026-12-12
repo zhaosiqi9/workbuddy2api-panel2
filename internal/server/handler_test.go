@@ -742,6 +742,125 @@ func TestChatHeadVetoRotatesToHealthyAccount(t *testing.T) {
 	}
 }
 
+// TestChatNonStreamFrameErrorRotatesToHealthyAccount 非流式请求：上游对第一个号
+// 回「HTTP 200 + 流内 6004 错误帧」，聚合体为空。网关应在写响应头之前换号，
+// 客户端拿到健康号的正常 200，坏号进入模型级软冷却。
+func TestChatNonStreamFrameErrorRotatesToHealthyAccount(t *testing.T) {
+	calls := map[string]int{}
+	const errFrame = "data: {\"error\":{\"message\":\"rate limited\",\"code\":6004}}\n\ndata: [DONE]\n\n"
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		calls[authz]++
+		if authz == "Bearer at-bad" {
+			return 200, errFrame, true
+		}
+		return 200, sseOK, true
+	})
+	p := testPoolWith(
+		&auth.Auth{UID: "bad", AccessToken: "at-bad", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "good", AccessToken: "at-good", ExpiresAt: 9999999999},
+	)
+	p.SetCredits("bad", 2000, 0) // 确定性源 r=0 → 先选 bad
+	p.SetCredits("good", 1000, 0)
+	h := NewHandler(Config{Pool: p, Upstream: up, SoftCooldown: time.Minute})
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
+	if rec.Code != 200 {
+		t.Fatalf("code=%d body=%s (want 200 from healthy account)", rec.Code, rec.Body)
+	}
+	if calls["Bearer at-bad"] != 1 || calls["Bearer at-good"] != 1 {
+		t.Errorf("calls=%v want bad=1 good=1", calls)
+	}
+	var got struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("非流式响应不是合法 JSON: %v body=%s", err, rec.Body)
+	}
+	if len(got.Choices) == 0 || got.Choices[0].Message.Content != "你好" {
+		t.Fatalf("客户端应拿到健康号正文，实际 body=%s", rec.Body)
+	}
+	assertModelCooling(t, p, "bad", "glm-5.2", time.Minute)
+}
+
+// TestChatStreamRoleFrameThenErrorRotates 流式请求：上游先发 role-only 帧、再发
+// 6004 错误帧。role 帧没有内容，网关暂存不写，仍可在零字节状态换号——客户端
+// 拿到健康号的正常流，坏号进模型级软冷却。
+func TestChatStreamRoleFrameThenErrorRotates(t *testing.T) {
+	calls := map[string]int{}
+	const roleThenErr = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n" +
+		"data: {\"error\":{\"message\":\"rate limited\",\"code\":6004}}\n\n" +
+		"data: [DONE]\n\n"
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		calls[authz]++
+		if authz == "Bearer at-bad" {
+			return 200, roleThenErr, true
+		}
+		return 200, sseOK, true
+	})
+	p := testPoolWith(
+		&auth.Auth{UID: "bad", AccessToken: "at-bad", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "good", AccessToken: "at-good", ExpiresAt: 9999999999},
+	)
+	p.SetCredits("bad", 2000, 0)
+	p.SetCredits("good", 1000, 0)
+	h := NewHandler(Config{Pool: p, Upstream: up, SoftCooldown: time.Minute})
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[]}`)))
+	if rec.Code != 200 {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+	if calls["Bearer at-bad"] != 1 || calls["Bearer at-good"] != 1 {
+		t.Errorf("calls=%v want bad=1 good=1", calls)
+	}
+	if body := rec.Body.String(); strings.Contains(body, "rate limited") || !strings.Contains(body, "你好") {
+		t.Fatalf("客户端不应看到被否决的 error 帧，且应拿到健康号正文：%q", body)
+	}
+	assertModelCooling(t, p, "bad", "glm-5.2", time.Minute)
+}
+
+// TestChatStreamErrorFrameAfterContentCools 正文已经发给客户端之后上游才投递
+// 6004 错误帧：换号已不可能（字节已出），但账号该冷却的还得冷却——修复前这里
+// 只把 outcome 记成 stream_error，号不进任何冷却，下个请求继续撞同一堵墙。
+func TestChatStreamErrorFrameAfterContentCools(t *testing.T) {
+	calls := map[string]int{}
+	const contentThenErr = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"半句\"}}]}\n\n" +
+		"data: {\"error\":{\"message\":\"rate limited\",\"code\":6004}}\n\n" +
+		"data: [DONE]\n\n"
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		calls[authz]++
+		return 200, contentThenErr, true
+	})
+	p := testPoolWith(
+		&auth.Auth{UID: "bad", AccessToken: "at-bad", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "good", AccessToken: "at-good", ExpiresAt: 9999999999},
+	)
+	p.SetCredits("bad", 2000, 0)
+	p.SetCredits("good", 1000, 0)
+	h := NewHandler(Config{Pool: p, Upstream: up, SoftCooldown: time.Minute})
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[]}`)))
+	if rec.Code != 200 {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+	if calls["Bearer at-bad"] != 1 || calls["Bearer at-good"] != 0 {
+		t.Errorf("已产出内容的流不得再换号：calls=%v", calls)
+	}
+	if body := rec.Body.String(); !strings.Contains(body, "半句") {
+		t.Fatalf("客户端应拿到已产出的正文：%q", body)
+	}
+	assertModelCooling(t, p, "bad", "glm-5.2", time.Minute)
+}
+
 // TestChatSoftCoolsOnRateLimitBody 端到端回归 issue #28：上游用非 429 状态码
 // （400 + 限流文案）表达模型侧限流时，该账号必须进入 CoolSoft 冷却，而不是只换号。
 // 修复前 Classify 归 ErrClient → applyErrorPolicy 走 default 分支只换号不罚，
@@ -2892,5 +3011,357 @@ func TestNoHealthyHintPointsAtRealmPrefix(t *testing.T) {
 	h2 := NewHandler(Config{Pool: cnPool})
 	if got := h2.noHealthyHint("glm-5.3", "cn", "glm-5.3"); got != upstream.NoHealthyAccountHint() {
 		t.Errorf("另一域无健康号时应退回固定文案，got %q", got)
+	}
+}
+
+// shortenAdvisoryResend 把 11-128 重发的退避压到毫秒级（预算本身不改）。
+func shortenAdvisoryResend(t *testing.T) {
+	t.Helper()
+	oldBase, oldMax := advisoryResendBase, advisoryResendMax
+	advisoryResendBase = time.Millisecond
+	t.Cleanup(func() { advisoryResendBase, advisoryResendMax = oldBase, oldMax })
+}
+
+const advisoryBody = `{"code":"11-128","msg":"request illegal","displayMsg":{"zh":"请求被拦截，请重新发送"}}`
+
+// TestChatAdvisoryBlockResendsSameAccountThenSucceeds 11-128「请求被拦截，请重新发送」
+// 是渠道级的**建议重发**暂停：同一账号、同一 body 重发两次通常就过。改前这里 calls=1
+// 且账号进 600s 软冷却（健康号被踢出池子，却一次都没重试过）。
+func TestChatAdvisoryBlockResendsSameAccountThenSucceeds(t *testing.T) {
+	shortenAdvisoryResend(t)
+	var calls int
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		calls++
+		if calls <= 2 {
+			return 400, advisoryBody, false
+		}
+		return 200, sseOK, true
+	})
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
+	h := NewHandler(Config{Pool: p, Upstream: up, MaxRotate: 1, SoftCooldown: time.Hour})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[{"role":"user","content":"hi"}]}`)))
+
+	if rec.Code != 200 {
+		t.Fatalf("code=%d body=%s (want 200 after resends)", rec.Code, rec.Body)
+	}
+	if calls != 3 {
+		t.Errorf("calls=%d want 3（首试 + 2 次重发）", calls)
+	}
+	if st, _ := p.Status("u1"); st.Cooling || st.Disabled {
+		t.Errorf("advisory 拦截不得罚号: %+v", st)
+	}
+	if body := rec.Body.String(); !strings.Contains(body, "你好") || !strings.Contains(body, "data: [DONE]") {
+		t.Errorf("应正常回 SSE: %s", body)
+	}
+}
+
+// TestChatAdvisoryBlockExhaustedFailsRequestLevel 重发预算耗尽后按请求级错误回 400：
+// 不冷却、不换号，上游原文与 gateway_hint 都带上（改前是 calls=1 + 软冷却 + 503）。
+func TestChatAdvisoryBlockExhaustedFailsRequestLevel(t *testing.T) {
+	shortenAdvisoryResend(t)
+	var calls int
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		calls++
+		return 400, advisoryBody, false
+	})
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
+	h := NewHandler(Config{Pool: p, Upstream: up, MaxRotate: 1, SoftCooldown: time.Hour})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`)))
+
+	if rec.Code != 400 {
+		t.Fatalf("code=%d body=%s (want 400 request-level)", rec.Code, rec.Body)
+	}
+	if calls != 3 {
+		t.Errorf("calls=%d want 3（2 次重发 + 终态）", calls)
+	}
+	var got struct {
+		Error struct {
+			Code        string `json:"code"`
+			Message     string `json:"message"`
+			GatewayHint string `json:"gateway_hint"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("响应不是合法 JSON: %v (%s)", err, rec.Body)
+	}
+	if got.Error.Code != "channel_verification_blocked" {
+		t.Errorf("error.code=%q want channel_verification_blocked", got.Error.Code)
+	}
+	if !strings.Contains(got.Error.Message, "11-128") {
+		t.Errorf("error.message 应透传上游原文: %q", got.Error.Message)
+	}
+	if !strings.Contains(got.Error.GatewayHint, "switching accounts will not help") {
+		t.Errorf("gateway_hint 应点名换号无用: %q", got.Error.GatewayHint)
+	}
+	if st, _ := p.Status("u1"); st.Cooling || st.Disabled {
+		t.Errorf("advisory 终态不得罚号: %+v", st)
+	}
+}
+
+// TestChatOrdinary400NotRetried 钉住「其它 4xx 不重试」：11101 一次就失败。
+func TestChatOrdinary400NotRetried(t *testing.T) {
+	shortenAdvisoryResend(t)
+	var calls int
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		calls++
+		return 400, `{"code":11101,"msg":"invalid request body"}`, false
+	})
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
+	h := NewHandler(Config{Pool: p, Upstream: up, MaxRotate: 1, SoftCooldown: time.Hour})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`)))
+
+	if calls != 1 {
+		t.Errorf("calls=%d want 1（11101 不得触发重发）", calls)
+	}
+	if rec.Code != 400 {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+	var got struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("响应不是合法 JSON: %v (%s)", err, rec.Body)
+	}
+	if got.Error.Code != "bad_params" {
+		t.Errorf("error.code=%q want bad_params", got.Error.Code)
+	}
+}
+
+// TestChatAdvisoryBlockCancelledDuringResendStops 客户端在重发等待期间断连：
+// 立刻停止重发，也不拿这份 11-128 去罚号。
+func TestChatAdvisoryBlockCancelledDuringResendStops(t *testing.T) {
+	shortenAdvisoryResend(t)
+	advisoryResendBase = time.Second // 若没看 ctx，会真睡 1s
+	var calls int
+	req := httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`))
+	ctx, cancel := context.WithCancel(req.Context())
+	defer cancel()
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		calls++
+		cancel() // 第一次被拦后客户端就断连
+		return 400, advisoryBody, false
+	})
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
+	h := NewHandler(Config{Pool: p, Upstream: up, MaxRotate: 1, SoftCooldown: time.Hour})
+	h.ServeHTTP(httptest.NewRecorder(), req.WithContext(ctx))
+
+	if calls != 1 {
+		t.Errorf("calls=%d want 1（ctx 已取消，不再重发）", calls)
+	}
+	if st, _ := p.Status("u1"); st.Cooling || st.Disabled {
+		t.Errorf("ctx 取消不得罚号: %+v", st)
+	}
+}
+
+// ---- 大请求体图片整形（shape.go，默认关闭）----
+
+func shapeImageMsg(url string) string {
+	return `{"role":"user","content":[{"type":"image_url","image_url":{"url":"` + url + `"}}]}`
+}
+
+// TestShapeChatBodyDedupKeepsNewest 同图按内容去重只留最新一份，其余字段（model、
+// role 等）原样保留。
+func TestShapeChatBodyDedupKeepsNewest(t *testing.T) {
+	body := []byte(`{"model":"m","messages":[` + shapeImageMsg("img:old") + `,` + shapeImageMsg("img:old") + `,` + shapeImageMsg("img:new") + `]}`)
+	out, res := shapeChatBody(body, ShapeOptions{MaxBytes: 1 << 20, MaxImages: 64})
+	if res.Deduped != 1 || res.Dropped != 0 || res.Evicted != 0 {
+		t.Fatalf("res=%+v want 只去重一张", res)
+	}
+	if !json.Valid(out) {
+		t.Fatalf("整形后不是合法 JSON: %s", out)
+	}
+	if n := strings.Count(string(out), `"img:old"`); n != 1 {
+		t.Errorf(`"img:old" 出现 %d 次，want 1（保留最新那份）: %s`, n, out)
+	}
+	if !strings.Contains(string(out), `"img:new"`) || !strings.Contains(string(out), `"model":"m"`) {
+		t.Errorf("其余字段/新图必须保留: %s", out)
+	}
+}
+
+// TestShapeChatBodyCapsImageCount 张数上限只留最新 N 张，更早的图被丢掉。
+func TestShapeChatBodyCapsImageCount(t *testing.T) {
+	body := []byte(`{"model":"m","messages":[` + shapeImageMsg("img:1") + `,` + shapeImageMsg("img:2") + `,` + shapeImageMsg("img:3") + `]}`)
+	out, res := shapeChatBody(body, ShapeOptions{MaxBytes: 1 << 20, MaxImages: 2})
+	if res.Dropped != 1 || res.Deduped != 0 {
+		t.Fatalf("res=%+v want 丢最早一张", res)
+	}
+	s := string(out)
+	if strings.Contains(s, `"img:1"`) || !strings.Contains(s, `"img:2"`) || !strings.Contains(s, `"img:3"`) {
+		t.Errorf("应只保留最新两张: %s", s)
+	}
+}
+
+// TestShapeChatBodyEvictsOldestOverBudget 超字节预算时从最旧的图开始换文字占位，
+// 图丢光仍超预算才置 OverBudget（由 handler 回 413）。
+func TestShapeChatBodyEvictsOldestOverBudget(t *testing.T) {
+	big := strings.Repeat("x", 2000)
+	body := []byte(`{"model":"m","messages":[` + shapeImageMsg("img:old:"+big) + `,` + shapeImageMsg("img:new:"+big) + `]}`)
+	out, res := shapeChatBody(body, ShapeOptions{MaxBytes: 3000, MaxImages: 64})
+	if res.Evicted != 1 {
+		t.Fatalf("res=%+v want 恰好换掉最旧一张", res)
+	}
+	if res.OverBudget {
+		t.Errorf("换掉一张后应进预算: res=%+v len=%d", res, len(out))
+	}
+	s := string(out)
+	if strings.Contains(s, "img:old:") || !strings.Contains(s, "img:new:") || !strings.Contains(s, "image omitted") {
+		t.Errorf("应丢最旧、留最新、留占位: %s", s[:min(len(s), 300)])
+	}
+	// 预算小到放不下任何图：全部换成占位，仍超（这个 body 的骨架 >64 字节）→ 413。
+	_, res = shapeChatBody(body, ShapeOptions{MaxBytes: 64, MaxImages: 64})
+	if !res.OverBudget || res.ImagesAfter != 0 {
+		t.Errorf("res=%+v want OverBudget 且图已丢光", res)
+	}
+}
+
+// TestChatShapeOverBudgetReturns413 整形后仍超预算：413 + payload_too_large +
+// 可执行提示（开新会话/放宽 WB2A_SHAPE_MAX_BYTES）。
+func TestChatShapeOverBudgetReturns413(t *testing.T) {
+	var calls int
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		calls++
+		return 200, sseOK, true
+	})
+	p := testPoolWith(&auth.Auth{UID: "sh1", AccessToken: "at-sh1", ExpiresAt: 9999999999})
+	h := NewHandler(Config{Pool: p, Upstream: up, Shape: ShapeOptions{MaxBytes: 64}})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"`+strings.Repeat("长", 200)+`"}]}`)))
+
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("code=%d body=%s want 413", rec.Code, rec.Body)
+	}
+	if calls != 0 {
+		t.Errorf("calls=%d want 0（超预算不发上游）", calls)
+	}
+	var got struct {
+		Error struct {
+			Code        string `json:"code"`
+			GatewayHint string `json:"gateway_hint"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("响应不是合法 JSON: %v (%s)", err, rec.Body)
+	}
+	if got.Error.Code != "payload_too_large" {
+		t.Errorf("error.code=%q want payload_too_large", got.Error.Code)
+	}
+	if !strings.Contains(got.Error.GatewayHint, "WB2A_SHAPE_MAX_BYTES") {
+		t.Errorf("gateway_hint 应给出可执行出路: %q", got.Error.GatewayHint)
+	}
+}
+
+// TestChatShapeDisabledLeavesBodyUntouched 默认关闭：不配 Shape，出站 body 与客户端
+// 发来的逐字节一致（零回归的主用例）。
+func TestChatShapeDisabledLeavesBodyUntouched(t *testing.T) {
+	sent := `{"model":"glm-5.2","stream":true,"messages":[` + shapeImageMsg("img:old") + `,` + shapeImageMsg("img:old") + `]}`
+	var got []byte
+	up := &upstream.Client{
+		HTTP: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			got, _ = io.ReadAll(r.Body)
+			return &http.Response{
+				StatusCode: 200,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(sseOK)),
+			}, nil
+		})},
+		ChatBaseCN:    "https://fake.example",
+		BillingBaseCN: "https://fake.example",
+	}
+	p := testPoolWith(&auth.Auth{UID: "sh2", AccessToken: "at-sh2", ExpiresAt: 9999999999})
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(sent)))
+
+	if rec.Code != 200 {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+	if strings.Count(string(got), "img:old") != 2 {
+		t.Errorf("关闭整形时不得动 body: %s", got)
+	}
+}
+
+// TestPseudoStreamRotatesOnCut 伪流式端到端：第一个账号流内断流（有正文分片、无
+// finish_reason、无 [DONE]）时客户端还没收到任何内容，网关换号重试；第二个账号
+// 正常收尾。客户端只看到第二条流（断流那半句被聚合后丢弃），且终态恰好一个。
+func TestPseudoStreamRotatesOnCut(t *testing.T) {
+	cut := `data: {"id":"c1","choices":[{"index":0,"delta":{"content":"半句"}}]}` + "\n\n"
+	full := `data: {"id":"c2","choices":[{"index":0,"delta":{"content":"完整回答"}}]}` + "\n\n" +
+		`data: {"id":"c2","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}` + "\n\n" +
+		"data: [DONE]\n\n"
+	calls := 0
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		calls++
+		if strings.Contains(authz, "at-ps1") {
+			return 200, cut, true
+		}
+		return 200, full, true
+	})
+	p := testPoolWith(
+		&auth.Auth{UID: "ps1", AccessToken: "at-ps1", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "ps2", AccessToken: "at-ps2", ExpiresAt: 9999999999},
+	)
+	h := NewHandler(Config{Pool: p, Upstream: up, PseudoStream: true})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(headKeepaliveStreamBody)))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "半句") {
+		t.Fatalf("断流账号的内容泄漏给客户端（伪流式应无内容可泄漏）:\n%s", body)
+	}
+	if !strings.Contains(body, "完整回答") {
+		t.Fatalf("换号后的内容没到客户端:\n%s", body)
+	}
+	if n := strings.Count(body, `"finish_reason":"stop"`); n != 1 {
+		t.Fatalf("终态帧出现 %d 次，应恰好 1 次:\n%s", n, body)
+	}
+	requireOneTerminal(t, body)
+	if calls != 2 {
+		t.Fatalf("上游调用 %d 次，应为 2（断流一次 + 换号一次）", calls)
+	}
+	if got := rec.Result().Header.Get("X-Wb-Account"); got != "ps2" {
+		t.Fatalf("X-Wb-Account=%q，应为最终成功的 ps2", got)
+	}
+}
+
+// TestPseudoStreamOffKeepsCutAsTruncation 开关关闭时行为不变：同一个断流仍按原
+// 透传路径补 finish_reason=length 终态、不换号（客户端因此会撞同一账号）。
+func TestPseudoStreamOffKeepsCutAsTruncation(t *testing.T) {
+	cut := `data: {"id":"c1","choices":[{"index":0,"delta":{"content":"半句"}}]}` + "\n\n"
+	calls := 0
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		calls++
+		return 200, cut, true
+	})
+	p := testPoolWith(&auth.Auth{UID: "po1", AccessToken: "at-po1", ExpiresAt: 9999999999})
+	h := NewHandler(Config{Pool: p, Upstream: up})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(headKeepaliveStreamBody)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+	body := rec.Body.String()
+	if ct := rec.Result().Header.Get("Content-Type"); ct != "text/event-stream" {
+		t.Fatalf("开关关闭时应走原透传路径，Content-Type=%q", ct)
+	}
+	if !strings.Contains(body, "半句") || !strings.Contains(body, `"finish_reason":"length"`) {
+		t.Fatalf("开关关闭时应照旧把断流降级为 length 终态:\n%s", body)
+	}
+	requireOneTerminal(t, body)
+	if calls != 2 {
+		// 断流盲重试：同一账号再打一次（这正是伪流式要避免的），不是换号。
+		t.Fatalf("上游调用 %d 次，应为 2（同账号盲重试一次，不换号）", calls)
 	}
 }

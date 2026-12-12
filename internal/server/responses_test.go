@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -747,6 +748,98 @@ func TestUsageCacheFields(t *testing.T) {
 	}
 }
 
+// TestConvertUsageNullCacheAndReasoning 上游 details 里的缓存/思考字段可能是
+// JSON null（键存在、值为 nil）。旧实现 `if c, ok := d["cached_tokens"]` 在值为
+// nil 时 ok 仍为 true，把 null 原样下发；Codex 以 i64 反序列化
+// response.completed 时整轮断流（invalid type: null, expected i64）。
+// 这里同时锁住：null/缺键不下发、显式 0 保留、details 两个对象恒在、
+// reasoning_tokens 补齐。
+func TestConvertUsageNullCacheAndReasoning(t *testing.T) {
+	got := convertUsage(map[string]any{
+		"prompt_tokens":             float64(100),
+		"completion_tokens":         float64(20),
+		"total_tokens":              float64(120),
+		"prompt_tokens_details":     map[string]any{"cached_tokens": nil},
+		"completion_tokens_details": map[string]any{"reasoning_tokens": float64(7)},
+	})
+	in, _ := got["input_tokens_details"].(map[string]any)
+	if in == nil {
+		t.Fatalf("input_tokens_details 缺失: %v", got)
+	}
+	if _, ok := in["cached_tokens"]; ok {
+		t.Fatalf("null cached_tokens 不该下发: %v", in)
+	}
+	outDetails, _ := got["output_tokens_details"].(map[string]any)
+	if outDetails == nil || outDetails["reasoning_tokens"] != float64(7) {
+		t.Fatalf("output_tokens_details=%v want reasoning_tokens 7", outDetails)
+	}
+	if b, err := json.Marshal(got); err != nil {
+		t.Fatal(err)
+	} else if strings.Contains(string(b), `"cached_tokens":null`) {
+		t.Fatalf("usage 里仍有 null 缓存字段: %s", b)
+	}
+
+	// 显式 0 是「量过的未命中」，与「不知道」不是一回事，必须保留。
+	got = convertUsage(map[string]any{
+		"prompt_tokens_details": map[string]any{"cached_tokens": float64(0)},
+	})
+	in, _ = got["input_tokens_details"].(map[string]any)
+	if in == nil || in["cached_tokens"] != float64(0) {
+		t.Fatalf("显式 0 被吞: %v", got)
+	}
+
+	// 上游只给平铺别名时也要取到命中数。
+	got = convertUsage(map[string]any{"prompt_cache_hit_tokens": float64(8960)})
+	in, _ = got["input_tokens_details"].(map[string]any)
+	if in == nil || in["cached_tokens"] != float64(8960) {
+		t.Fatalf("别名回退失败: %v", got)
+	}
+
+	// 完全没有 details：两个 details 对象仍须存在，缓存键不出现，
+	// reasoning_tokens 落 0；缺思考数时不能把 0 当「读过上游」的证据写回缓存。
+	got = convertUsage(map[string]any{"prompt_tokens": float64(1)})
+	in, _ = got["input_tokens_details"].(map[string]any)
+	outDetails, _ = got["output_tokens_details"].(map[string]any)
+	if in == nil || outDetails == nil || outDetails["reasoning_tokens"] != float64(0) {
+		t.Fatalf("details 未补齐: %v", got)
+	}
+	if _, ok := in["cached_tokens"]; ok {
+		t.Fatalf("未知缓存不该补 0: %v", in)
+	}
+
+	// 端到端：非流式出口 chatCompletionToResponse（responses.go:1142）走同一
+	// convertUsage；流式出口 emitCompleted（responses.go:1940）共用同一函数。
+	obj := map[string]any{
+		"id":      "chatcmpl-nullcache",
+		"model":   "m",
+		"created": float64(1),
+		"choices": []any{map[string]any{
+			"index":         0,
+			"message":       map[string]any{"role": "assistant", "content": "hi"},
+			"finish_reason": "stop",
+		}},
+		"usage": map[string]any{
+			"prompt_tokens":         float64(10),
+			"completion_tokens":     float64(2),
+			"prompt_tokens_details": map[string]any{"cached_tokens": nil},
+		},
+	}
+	resp := chatCompletionToResponse(obj, nil)
+	b, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), `"cached_tokens":null`) {
+		t.Fatalf("response 序列化里仍有 null 缓存字段: %s", b)
+	}
+	// 顶层 token 字段保留原值类型（int 造 usage 时仍是 int），
+	// 既有 TestChatCompletionToResponse 的 `u["input_tokens"] != 1` 不受影响。
+	typed := convertUsage(map[string]any{"prompt_tokens": 1})
+	if typed["input_tokens"] != 1 {
+		t.Fatalf("prompt_tokens 原值类型被改: %#v", typed["input_tokens"])
+	}
+}
+
 // commitTrackingWriter 模拟 net/http 的响应提交语义：Write/Flush 在未提交时
 // 隐式 WriteHeader(200)；提交后的重复 WriteHeader 计数（= 线上那条
 // "superfluous response.WriteHeader call" 警告的来源）。
@@ -1208,5 +1301,170 @@ func TestResponsesToolOutputImagesMoveToUserMessage(t *testing.T) {
 			{"type":"output_text","text":"a"},{"type":"output_text","text":"b"}]}]`)
 	if len(m) != 2 || asString(m[1].(map[string]any)["content"]) != "ab" {
 		t.Fatalf("纯文本=%#v", m)
+	}
+}
+
+func TestResponsesStoreChainReplay(t *testing.T) {
+	s := newResponsesStore()
+	userMsg := func(text string) []any {
+		return normalizeInputItems([]any{map[string]any{
+			"type": "message", "role": "user",
+			"content": []any{map[string]any{"type": "input_text", "text": text}},
+		}})
+	}
+	s.begin(&storedResponse{id: "resp_a", model: "m", input: userMsg("ls")})
+	s.complete("resp_a", map[string]any{
+		"id":     "resp_a",
+		"output": []any{map[string]any{"type": "message", "role": "assistant"}},
+	}, "completed")
+	s.begin(&storedResponse{id: "resp_b", prevID: "resp_a", model: "m", input: userMsg("next")})
+
+	hist, size, ok := s.history("resp_b")
+	if !ok || len(hist) != 3 || size <= 0 {
+		t.Fatalf("history ok=%v len=%d size=%d，want 上一轮 input/output + 本轮 input", ok, len(hist), size)
+	}
+
+	h := &Handler{respStore: s}
+	st := &responsesState{id: "resp_c", prevID: "resp_b", model: "m", input: userMsg("third")}
+	out, err := h.expandPreviousResponse(st, []byte(`{"model":"m","input":"third","previous_response_id":"resp_b"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(out, &obj); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := obj["previous_response_id"]; ok {
+		t.Fatal("展开后必须删掉 previous_response_id")
+	}
+	if items, _ := obj["input"].([]any); len(items) != 4 {
+		t.Fatalf("input len=%d，want 3 条历史 + 本轮", len(items))
+	}
+
+	// 链断了必须明确报错，不能静默少一轮历史。
+	st2 := &responsesState{id: "resp_d", prevID: "resp_gone", input: userMsg("x")}
+	if _, err := h.expandPreviousResponse(st2, []byte(`{"input":"x","previous_response_id":"resp_gone"}`)); !errors.Is(err, errResponsesPreviousGone) {
+		t.Fatalf("err=%v，want errResponsesPreviousGone", err)
+	}
+}
+
+func TestResponsesStoreCancelSemantics(t *testing.T) {
+	s := newResponsesStore()
+	fired := 0
+	s.begin(&storedResponse{id: "resp_x", model: "m", cancel: func() { fired++ }})
+	resp, status, ok, cancelled := s.cancel("resp_x")
+	if !ok || !cancelled || status != "cancelled" || fired != 1 {
+		t.Fatalf("cancel ok=%v cancelled=%v status=%q fired=%d", ok, cancelled, status, fired)
+	}
+	if got := asString(resp["status"]); got != "cancelled" {
+		t.Fatalf("返回对象 status=%q，want cancelled", got)
+	}
+	// 终态后再取消：不再回调，仍报 cancelled（幂等）。
+	if _, _, ok, cancelled = s.cancel("resp_x"); !ok || !cancelled || fired != 1 {
+		t.Fatalf("重复 cancel ok=%v cancelled=%v fired=%d", ok, cancelled, fired)
+	}
+
+	// 已完成的历史不能被 cancel 改写成 cancelled。
+	s.begin(&storedResponse{id: "resp_y"})
+	s.complete("resp_y", map[string]any{"id": "resp_y", "status": "completed", "output": []any{}}, "completed")
+	if _, status, ok, cancelled = s.cancel("resp_y"); !ok || cancelled || status != "completed" {
+		t.Fatalf("终态 cancel ok=%v cancelled=%v status=%q", ok, cancelled, status)
+	}
+	if _, _, ok, _ = s.cancel("resp_missing"); ok {
+		t.Fatal("缺失记录必须 ok=false")
+	}
+}
+
+func TestResponsesWriterArchivesOnComplete(t *testing.T) {
+	s := newResponsesStore()
+	st := &responsesState{id: "resp_gw", enabled: true}
+	s.begin(&storedResponse{id: st.id})
+	rr := httptest.NewRecorder()
+	w := &responsesWriter{ResponseWriter: rr, stream: true, meta: &responsesMeta{}, state: st, store: s}
+	if err := w.handleChunk(map[string]any{
+		"id": "chatcmpl-1", "model": "m",
+		"choices": []any{map[string]any{"delta": map[string]any{"content": "hi"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.handleFrame("data: [DONE]"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(rr.Body.String(), `"id":"resp_gw"`) {
+		t.Fatalf("回给客户端的 id 必须是网关生成的：%s", rr.Body.String())
+	}
+	raw, ok := s.body("resp_gw")
+	if !ok {
+		t.Fatal("completed 之后 GET 该 id 必须命中")
+	}
+	var obj map[string]any
+	if json.Unmarshal(raw, &obj) != nil || obj["status"] != "completed" {
+		t.Fatalf("存档=%s", raw)
+	}
+}
+
+func TestResponsesResourceEndpoints(t *testing.T) {
+	h := NewHandler(Config{})
+	h.respStore.begin(&storedResponse{id: "resp_live", model: "m", input: normalizeInputItems([]any{
+		map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": "hi"}}},
+	})})
+	h.respStore.complete("resp_live", map[string]any{"id": "resp_live", "object": "response", "status": "completed", "output": []any{}}, "completed")
+
+	do := func(method, path string) *httptest.ResponseRecorder {
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, httptest.NewRequest(method, path, nil))
+		return rr
+	}
+
+	if rr := do("GET", "/v1/responses/resp_live"); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "resp_live") {
+		t.Fatalf("GET code=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if rr := do("GET", "/v1/responses/resp_nope"); rr.Code != http.StatusNotFound {
+		t.Fatalf("GET 缺失 code=%d，want 404", rr.Code)
+	}
+	// 终态响应不可取消：409 + response_not_cancellable（不能改写成 cancelled）。
+	rr := do("POST", "/v1/responses/resp_live/cancel")
+	if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "response_not_cancellable") {
+		t.Fatalf("cancel 终态 code=%d body=%s", rr.Code, rr.Body.String())
+	}
+	rr = do("GET", "/v1/responses/resp_live/input_items")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("input_items code=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var list struct {
+		Object string           `json:"object"`
+		Data   []map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &list); err != nil || list.Object != "list" || len(list.Data) != 1 {
+		t.Fatalf("input_items body=%s err=%v", rr.Body.String(), err)
+	}
+	if rr = do("DELETE", "/v1/responses/resp_live"); rr.Code != http.StatusOK {
+		t.Fatalf("DELETE code=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if rr = do("GET", "/v1/responses/resp_live"); rr.Code != http.StatusNotFound {
+		t.Fatalf("DELETE 后 GET code=%d，want 404", rr.Code)
+	}
+}
+
+// 单条上限在 begin 就判：超限的 input 不登记，否则它会先占着内存与 GET 名额，
+// evictLocked 还得为它挤掉别人的档案（complete 时才判已经太晚）。
+func TestResponsesBeginRejectsOversizedInput(t *testing.T) {
+	s := newResponsesStore()
+	huge := strings.Repeat("x", responsesStoredMaxBytes+1024)
+	if ok := s.begin(&storedResponse{id: "resp_big", model: "m",
+		input: normalizeInputItems([]any{map[string]any{"type": "message", "role": "user", "content": huge}})}); ok {
+		t.Fatal("超过单条上限的 input 不该登记")
+	}
+	if _, _, ok := s.history("resp_big"); ok {
+		t.Fatal("未登记的 id 不该查得到历史")
+	}
+	// 正常尺寸仍然登记（否则这条测试只是把 begin 关掉了也算过）。
+	if ok := s.begin(&storedResponse{id: "resp_small", model: "m", input: normalizeInputItems([]any{
+		map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": "hi"}}},
+	})}); !ok {
+		t.Fatal("正常尺寸应登记成功")
+	}
+	if _, _, ok := s.history("resp_small"); !ok {
+		t.Fatal("已登记的 id 应查得到历史")
 	}
 }

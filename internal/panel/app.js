@@ -484,7 +484,7 @@ $('btnLogout').onclick = () => {
 };
 
 /* ── 路由 ─────────────────────────────────────────────────────────── */
-const TITLES = { accounts: '账号池', proxies: '代理池', usage: '用量', packages: '积分构成', balhist: '余额趋势', quotascan: '额度扫描', taskscenter: '任务中心', models: '模型与档位', config: '配置', events: '运行日志', logs: '运行日志', modelrules: '模型规则', modellimits: '模型限流映射' };
+const TITLES = { accounts: '账号池', proxies: '代理池', usage: '用量', packages: '积分构成', balhist: '余额趋势', quotascan: '额度扫描', taskscenter: '任务中心', models: '模型与档位', agents: '客户端接入', config: '配置', events: '运行日志', logs: '运行日志', modelrules: '模型规则', modellimits: '模型限流映射' };
 function go(v) {
   if (v === 'events') {
     v = 'logs';
@@ -511,6 +511,7 @@ function go(v) {
   if (v === 'packages') loadPackages();
   if (v === 'balhist') loadBalance();
   if (v === 'quotascan') loadQuotaScan();
+  if (v === 'agents') loadAgentConfig();
   if (v === 'taskscenter') {
     reattachQueueView();
     // 实时任务卡只在「进入本页」时启动一次；reattachQueueView 还会被 5s 全局轮询反复调用，
@@ -693,6 +694,14 @@ function renderAccounts(list) {
     // 企业版不限量：上游 limitNum == -1，网关以 credits_total=-1 透出（见 upstream
     // enterpriseUnlimitedTotal）。此时剩余额度不参与展示，直接标「不限」。
     const unlimited = s.credits_total === -1;
+    // 每日预算（pool.daily_credit_limit）：启用时行内看到「今日已用/上限」，满额号用
+    // 警示色标出来——网关已经不给它派单了，状态列还写「可用」会让人以为池子没毛病。
+    const dayLimit = Number(s.daily_credit_limit) || 0;
+    const daySpent = Number(s.daily_credit_spent) || 0;
+    const dayCapped = s.daily_credit_capped === true;
+    if (dayCapped) {
+      tag += '<span class="tag bad" style="margin-left:6px" title="今日已满额，网关已停止给它派单，次日 0 点（北京时间）恢复">今日额度已满</span>';
+    }
     const cred = unlimited ? '不限'
       : (s.credits == null ? '—' : Number(s.credits).toLocaleString('zh-CN'));
     // 成本台账 tooltip（model_costs）：每模型实测单价（≤0 = 实测免费），运维据此
@@ -707,6 +716,10 @@ function renderAccounts(list) {
     // credits_raw。行内仍显示 0（可用），但把快照放进 tooltip：否则运维看不到死号里
     // 还压着多少积分，误以为余额被清空了。
     if (s.disabled && s.credits_raw > 0) credTip += '\n已禁用：可用 0，冻结快照 ' + s.credits_raw;
+    if (dayLimit > 0) {
+      credTip += '\n今日已用 ' + daySpent + ' / ' + dayLimit +
+        (dayCapped ? '（已满额，次日 0 点恢复）' : '');
+    }
     const costs = (s.model_costs || []).filter(c => c.model);
     if (costs.length) {
       credTip += '\n实测单价（credits/1K）：\n' + costs.map(c =>
@@ -2313,6 +2326,8 @@ const CFG_MAP = {
   makeup_cards_per_round: ['schedule', 'makeup_cards_per_round'],
   max_in_flight: ['pool', 'max_in_flight'], max_in_flight_global: ['pool', 'max_in_flight_global'],
   breaker_threshold: ['pool', 'breaker_threshold'],
+  min_dispatch_interval: ['pool', 'min_dispatch_interval'], min_dispatch_jitter: ['pool', 'min_dispatch_jitter'],
+  dispatch_max_wait: ['pool', 'dispatch_max_wait'],
   degrade_threshold: ['pool', 'degrade_threshold'], degrade_cooldown: ['pool', 'degrade_cooldown'],
   degrade_cooldown_max: ['pool', 'degrade_cooldown_max'],
   cost_explore_interval: ['pool', 'cost_explore_interval'],
@@ -2483,11 +2498,12 @@ function collectConfig() {
 /* Go 时长字段即时校验：空 = 沿用现值（collectConfig 跳过发送）；非空必须是
    ParseDuration 语法（30m / 2h / 600s / 1h30m，可组合可带小数）。与后端
    config.go normalize() 的 time.ParseDuration 同口径，脏值在前端就地标红，
-   不再等到保存被拒。 */
-const DURATION_RE = /^(\d+(\.\d+)?(ns|us|µs|ms|s|m|h))+$/;
+   不再等到保存被拒。裸 "0" 是 time.ParseDuration 的合法写法（返回 0），
+   出站节拍三个字段的默认值就是 "0"。 */
+const DURATION_RE = /^(0|(\d+(\.\d+)?(ns|us|µs|ms|s|m|h))+)$/;
 const DURATION_FIELDS = ['soft_rate', 'soft_rate_max', 'breaker_cooldown', 'breaker_cooldown_max',
   'degrade_cooldown', 'degrade_cooldown_max', 'cost_explore_interval', 'balance_window', 'expiring_soon', 'ttl',
-  'keepalive_refresh_window'];
+  'keepalive_refresh_window', 'min_dispatch_interval', 'min_dispatch_jitter', 'dispatch_max_wait'];
 const DURATION_TIP = '格式应为 Go 时长：30m / 2h / 600s / 1h30m';
 function durationBad(name) {
   const el = $('cfgForm').elements[name];
@@ -8322,3 +8338,91 @@ async function releaseRestriction() {
 if ($('btnRestrictRelease')) $('btnRestrictRelease').onclick = releaseRestriction;
 if ($('btnQuotaScan')) $('btnQuotaScan').onclick = runQuotaScan;
 if ($('qsQ')) $('qsQ').oninput = () => renderQuotaScan({ rows: qsRows, enabled: true });
+
+/* ── 客户端接入 ───────────────────────────────────────────────────── */
+/* 只向服务端要「路径 + 片段」，不写盘：面板可能在容器里，碰不到客户端机器。
+   密钥由服务端从当前生效配置里取，这里不落 localStorage、不进 URL。 */
+let acClients = [];
+
+async function loadAgentConfig() {
+  const note = $('acNote');
+  try {
+    if (!acClients.length) {
+      const d = await api('agent_config');
+      acClients = d.clients || [];
+      const sel = $('acClient');
+      if (sel && !sel.options.length) {
+        sel.innerHTML = acClients.map(c =>
+          '<option value="' + esc(c.id) + '">' + esc(c.label) + '（' + esc(c.protocol) + '）</option>'
+        ).join('');
+      }
+    }
+    await genAgentConfig();
+  } catch (e) {
+    if (note) note.textContent = '读取失败：' + (e.message || e);
+  }
+}
+
+async function genAgentConfig() {
+  const note = $('acNote');
+  const sel = $('acClient');
+  const client = sel ? sel.value : '';
+  if (!client) return;
+  let q = 'client=' + encodeURIComponent(client);
+  const base = $('acBase') ? $('acBase').value.trim() : '';
+  const model = $('acModel') ? $('acModel').value.trim() : '';
+  if (base) q += '&base_url=' + encodeURIComponent(base);
+  if (model) q += '&model=' + encodeURIComponent(model);
+  if (note) note.textContent = '生成中…';
+  try {
+    const d = await api('agent_config?' + q);
+    renderAgentConfig(d.result);
+    if (note) note.textContent = '';
+  } catch (e) {
+    if (note) note.textContent = '生成失败：' + (e.message || e);
+  }
+}
+
+function renderAgentConfig(res) {
+  const out = $('acOut');
+  if (!out) return;
+  if (!res) { out.innerHTML = ''; return; }
+  const files = (res.files || []).map((f, i) =>
+    '<div class="box"><header><h3>' + esc(f.path) + '</h3>' +
+    '<span class="note">' + esc(f.format) + ' · ' + esc(f.mode === 'merge' ? '并入现有文件' : f.mode) + '</span>' +
+    '<span class="grow"></span>' +
+    '<button type="button" class="xs" data-ac-copy="' + i + '">复制</button></header>' +
+    '<div class="pad"><pre class="ac-pre" id="acPre' + i + '">' + esc(f.content) + '</pre></div></div>'
+  ).join('');
+  const notes = (res.notes || []).map(n => '<li>' + esc(n) + '</li>').join('');
+  out.innerHTML =
+    '<div class="box"><header><h3>连接信息</h3><span class="grow"></span>' +
+    '<span class="note">' + esc(res.label || res.client) + '</span></header>' +
+    '<div class="pad">' +
+    '<div class="grid2">' +
+    '<label class="fld"><span class="lb">根地址（不带 /v1）</span>' +
+    '<input readonly value="' + esc(res.root_url) + '"></label>' +
+    '<label class="fld"><span class="lb">OpenAI 兼容地址</span>' +
+    '<input readonly value="' + esc(res.base_url) + '"></label>' +
+    '</div>' +
+    (res.key_included ? '' : '<div class="hint">网关未启用鉴权，片段里的密钥是占位符，可原样保留。</div>') +
+    (notes ? '<ul class="hint">' + notes + '</ul>' : '') +
+    '</div></div>' + files;
+  out.querySelectorAll('[data-ac-copy]').forEach(btn => {
+    btn.onclick = () => copyAgentFile(btn.dataset.acCopy);
+  });
+}
+
+async function copyAgentFile(i) {
+  const pre = $('acPre' + i);
+  if (!pre) return;
+  try {
+    await navigator.clipboard.writeText(pre.textContent);
+    toast('已复制');
+  } catch (e) {
+    toast('复制失败：' + (e.message || e), 'bad');
+  }
+}
+
+if ($('btnAcGen')) $('btnAcGen').onclick = () => genAgentConfig();
+if ($('acClient')) $('acClient').onchange = () => genAgentConfig();

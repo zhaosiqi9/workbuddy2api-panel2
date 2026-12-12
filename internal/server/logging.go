@@ -28,6 +28,11 @@ import (
 // 否则一条请求就能把归档行撑大。截断只影响展示，不影响请求处理。
 const maxUserAgentLen = 200
 
+// maxConversationKeyLen 归档里保留的会话键字节上限。键可能是客户端自由文本
+// （prompt_cache_key），不截断会让一条请求撑大归档行；截断只影响归集粒度，
+// 不影响请求处理。按字节切必须走 logfmt.Truncate，否则中文键会被切成乱码。
+const maxConversationKeyLen = 128
+
 // chatSeq 进程级请求序号。
 var chatSeq atomic.Int64
 
@@ -96,6 +101,11 @@ type chatStat struct {
 	// 同一哲学：请求值与实际生效值分开记录，未降级时为空）。
 	modelEff string
 
+	// convKey/convSource 对话级积分归集的键与来源，由 chatCompletions 在轮转循环外
+	// 算一次（见 handler.go 的 chatMeta 构造处）；这里只负责带到归档事件。
+	convKey    string
+	convSource string
+
 	logged bool
 }
 
@@ -159,6 +169,10 @@ type chatStatsReader struct {
 	thinkTokens int
 	hasThink    bool
 	errorFrame  bool
+	// errorPayload 本流第一个 error 帧的原文（含上游原始 error 对象）。只为
+	// 「已产出内容后罚号」留存：流式路径没法换号（字节已发），但账号该冷却的
+	// 还得冷却，分类要 payload（流内顶层 {code,msg} 帧的码不在 message 里）。
+	errorPayload string
 	// 上游 usage.quota（#305）：该 (账号, 模型) 24h 免费窗口的已用百分比与重置时刻。
 	// 只在免费/促销档模型上下发，付费档没有该对象。
 	quotaModel   string
@@ -292,6 +306,9 @@ func (s *chatStatsReader) parseSSELine(line string) {
 	}
 	if len(chunk.Error) > 0 {
 		s.errorFrame = true
+		if s.errorPayload == "" {
+			s.errorPayload = payload
+		}
 	}
 	for _, c := range chunk.Choices {
 		// 上游每帧都带 "tool_calls":[]（空数组），所以判据是长度而不是字段存在。
@@ -394,6 +411,9 @@ func unixSeconds(raw json.RawMessage) (time.Time, bool) {
 
 // SawErrorFrame 报告流中是否透传过 SSE error 帧。
 func (s *chatStatsReader) SawErrorFrame() bool { return s.errorFrame }
+
+// ErrorFramePayload 本流第一个 error 帧的原文（无 error 帧时为空串）。
+func (s *chatStatsReader) ErrorFramePayload() string { return s.errorPayload }
 
 // Read 返回原始数据，同时解析统计 TTFB/token。
 func (s *chatStatsReader) Read(p []byte) (int, error) {
@@ -680,6 +700,8 @@ func (t *requestTrace) event(status int) reqlog.Event {
 		e.Model = s.model
 		e.ModelEff = s.modelEff
 		e.Realm = s.realm
+		e.ConversationKey = logfmt.Truncate(s.convKey, maxConversationKeyLen)
+		e.ConversationSource = s.convSource
 		e.Outcome = s.outcome
 		e.TTFBMs = s.ttfb.Milliseconds()
 		e.Attempts = s.attempts

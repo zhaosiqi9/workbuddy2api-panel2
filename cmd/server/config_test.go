@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
 
@@ -998,6 +999,30 @@ func TestReserveCreditsDefaultAndOff(t *testing.T) {
 	}
 }
 
+// TestReserveCreditsByUIDNormalized 账号级覆盖的归一化：0 保留、正值保留、
+// 负值与空键剔除（不钳 0）。
+func TestReserveCreditsByUIDNormalized(t *testing.T) {
+	fp := filepath.Join(t.TempDir(), "reserve_by_uid.json")
+	body := `{"pool":{"reserve_credits_by_uid":{"u1":0,"u2":25,"neg":-3," ":7}}}`
+	if err := os.WriteFile(fp, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(fp)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	got := c.Pool.ReserveCreditsByUID
+	if len(got) != 2 || got["u1"] != 0 || got["u2"] != 25 {
+		t.Fatalf("want {u1:0,u2:25}, got %v", got)
+	}
+	if _, ok := got["neg"]; ok {
+		t.Fatal("负值应剔除（不能钳 0）")
+	}
+	if _, ok := got[" "]; ok {
+		t.Fatal("空键应剔除")
+	}
+}
+
 // TestServerReadTimeout 入站读取上限（issue #100）：空值回落默认 300s；
 // "0" = 显式不限制（0 是合法值不回落）；负值 fail fast（静默钳 0 会把保护悄悄关掉）。
 func TestServerReadTimeout(t *testing.T) {
@@ -1279,5 +1304,40 @@ func TestFillMissingConfigKeys(t *testing.T) {
 	after, _ := os.ReadFile(path)
 	if len(again) != 0 || string(after) != before {
 		t.Errorf("第二次调用应无动作，实际补了 %v", again)
+	}
+}
+
+// models.routes 校验：写错的值静默跳过等于「配了不生效」，所以保存时就点名第几项。
+func TestNormalizeModelRoutes(t *testing.T) {
+	cases := []struct {
+		name   string
+		routes []livecfg.ModelRoute
+		want   string // 错误子串；空 = 应通过
+	}{
+		{"ok", []livecfg.ModelRoute{{Match: " gpt-5.5 ", Target: " global:gpt-5.5 ", OverrideCatalog: true}}, ""},
+		{"empty-match", []livecfg.ModelRoute{{Match: "  ", Target: "x"}}, "match 和 target 都不能为空"},
+		{"empty-target", []livecfg.ModelRoute{{Match: "a", Target: ""}}, "match 和 target 都不能为空"},
+		{"wildcard-target", []livecfg.ModelRoute{{Match: "a*", Target: "global:*"}}, "不能带通配"},
+		{"match-with-prefix", []livecfg.ModelRoute{{Match: "cn:a", Target: "b"}}, "不能带域前缀"},
+		{"bad-target-prefix", []livecfg.ModelRoute{{Match: "a", Target: "globall:b"}}, "前缀只能是"},
+		{"target-without-name", []livecfg.ModelRoute{{Match: "a", Target: "global:"}}, "缺少模型名"},
+	}
+	for _, tc := range cases {
+		c := &Config{}
+		c.Models.Routes = tc.routes
+		err := c.normalizeModelRoutes()
+		if tc.want == "" {
+			if err != nil {
+				t.Errorf("%s: 合法配置被拒: %v", tc.name, err)
+				continue
+			}
+			if got := c.Models.Routes[0]; got.Match != "gpt-5.5" || got.Target != "global:gpt-5.5" {
+				t.Errorf("%s: 两端空白应被裁掉，实际 match=%q target=%q", tc.name, got.Match, got.Target)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err=%v, want 含 %q", tc.name, err, tc.want)
+		}
 	}
 }
