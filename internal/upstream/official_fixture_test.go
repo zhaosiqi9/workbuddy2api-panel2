@@ -64,9 +64,12 @@ var transportHeader = map[string]bool{
 // 硬比，每次跟版都得动门禁，等于自己给自己放水。抹掉号码后，UA 少一段、品牌变了、
 // x-ide-version 消失照样会红。
 //
-// 只放开这两个头：x-stainless-package-version / x-stainless-runtime-version 这类不随
+// x-client-version 同属这一族（值就是 clientVersion(a)，可被 upstream.client_version
+// 覆盖）；它的**具体值**由 client_identity 测试逐字钉住，这里只抹号不改覆盖。
+//
+// 只放开这三个头：x-stainless-package-version / x-stainless-runtime-version 这类不随
 // 配置走的版本号必须仍逐字钉住，所以不能对所有头一律抹版本号。
-var versionedHeader = map[string]bool{"user-agent": true, "x-ide-version": true}
+var versionedHeader = map[string]bool{"user-agent": true, "x-ide-version": true, "x-client-version": true}
 
 // verPat 三段式版本号（5.9.3 / 2.165.0）。
 var verPat = regexp.MustCompile(`\d+\.\d+\.\d+`)
@@ -145,10 +148,10 @@ func TestParityValueScope(t *testing.T) {
 		key, official, ours string
 		same                bool
 	}{
-		{"user-agent", "WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0", "WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.176.0", true},
-		{"user-agent", "WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0", "WorkBuddy/5.11.3 CLI/2.176.0", false},
+		{"user-agent", "WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0", "WorkBuddy/5.12.3 WorkBuddy/5.12.3 CLI/2.181.0", true},
+		{"user-agent", "WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0", "WorkBuddy/5.12.3 CLI/2.181.0", false},
 		{"user-agent", "WorkBuddy/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0", "WorkBuddy/5.9.4 WorkBuddy/5.9.4 CLI/2.165.0", false},
-		{"x-ide-version", "5.9.3", "5.11.3", true},
+		{"x-ide-version", "5.9.3", "5.12.3", true},
 		{"x-stainless-package-version", "6.25.0", "6.26.0", false},
 		{"x-stainless-runtime-version", "v22.21.1", "v22.22.0", false},
 	}
