@@ -324,7 +324,7 @@ type Config struct {
 		// 默认值已对齐官方 WorkBuddy 桌面形态（三段式），用户仍可配完全自定义值改写。
 		UserAgent string `json:"user_agent"`
 		// ClientVersion WorkBuddy 客户端版本段（出站 UA 的 `WorkBuddy/<ver>` 与归属头
-		// X-IDE-Version）。空 = 内置默认（对齐官方 CN 5.13.1 / GL 5.12.4 分发包）。
+		// X-IDE-Version）。空 = 内置默认（对齐官方 CN 5.13.1 / GL 5.12.5 分发包）。
 		ClientVersion string `json:"client_version"`
 		// CliVersion 出站 UA 中 `CLI/<ver>` 段的版本。空 = 内置默认（CN 分发包内置 CLI 2.185.0，GL 为 2.181.0）。
 		CliVersion string `json:"cli_version"`
@@ -376,6 +376,15 @@ type Config struct {
 		// 默认取 identity：这条规则是为 system 里的身份句设计的，把它套到用户数据上会让
 		// 「原样复述」「文件里的标识符」被静默改写（issue #318）。
 		SanitizeBrandScope string `json:"sanitize_brand_scope"`
+		// RedactEnabled 出站 prompt 双向脱敏（issue #378）：messages 里的 API key / 私钥 /
+		// JWT / Bearer / 口令赋值与自定义词换成 {{KIND_xxxxxxxx}} 发给上游，回复（流式与
+		// 非流式）里的占位符再换回原值；原值只在进程内存里，不落盘不进日志。缺省 false，
+		// 面板保存即热生效。
+		RedactEnabled bool `json:"redact_enabled"`
+		// RedactWords 自定义脱敏词（字面量、区分大小写；少于 2 字符的不生效）。
+		RedactWords []string `json:"redact_words"`
+		// RedactAllow 从不脱敏值（整值精确匹配，命中则原样发给上游）。
+		RedactAllow []string `json:"redact_allow"`
 		// EmbeddingsEnabled 实验特性：OpenAI 兼容嵌入端点 /v1/embeddings 的总开关。
 		// 默认关闭——上游嵌入只注册了 bge-m3 一个模型（1024 维），实际可用性随账号/租户
 		// 而异，且与对话模型是两套注册表，不适合默认敞开。面板保存后经 livecfg 热生效。
@@ -1517,6 +1526,19 @@ func (c *Config) normalizeModelRoutes() error {
 	return nil
 }
 
+func trimRedactList(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 func (c *Config) normalize() error {
 	var err error
 	if strings.TrimSpace(c.AuthDir) == "" {
@@ -1938,6 +1960,8 @@ func (c *Config) normalize() error {
 			c.Admin.AuditFile = "./data/admin_audit.log"
 		}
 	}
+	c.Features.RedactWords = trimRedactList(c.Features.RedactWords)
+	c.Features.RedactAllow = trimRedactList(c.Features.RedactAllow)
 	switch strings.ToLower(strings.TrimSpace(c.Features.SanitizeBrandScope)) {
 	case "", "all":
 		c.Features.SanitizeBrandScope = "all"
