@@ -112,6 +112,7 @@ type packageDetail struct {
 	CycleCapacitySize   flexFloat `json:"CycleCapacitySize"`
 	CycleCapacityRemain flexFloat `json:"CycleCapacityRemain"`
 	CycleCapacityUsed   flexFloat `json:"CycleCapacityUsed"`
+	CapacityUnit        string    `json:"CapacityUnit"`
 	// *Precise 优先：整数形态会把 0.47 这类小数截断，两者都在时以 Precise 为准。
 	CapacitySizePrecise        flexFloat `json:"CapacitySizePrecise"`
 	CapacityRemainPrecise      flexFloat `json:"CapacityRemainPrecise"`
@@ -145,6 +146,13 @@ func (c *Client) globalUserResource(a *auth.Auth, soon time.Duration) (remain, t
 	if uerr := json.Unmarshal(raw, &sum); uerr != nil {
 		return 0, 0, 0, time.Time{}, 0, nil, fmt.Errorf("billing summary parse: %w", uerr)
 	}
+	credits := sum.Packages[:0]
+	for _, p := range sum.Packages {
+		if isCreditUnit(p.CapacityUnit) {
+			credits = append(credits, p)
+		}
+	}
+	sum.Packages = credits
 	// 顺手记下这个号是不是付费号：选号对 exclusive 模型（免费号调不通）据此跳过它。
 	// 零额外请求——这个字段本来就在 summary 里，此前只解析不用。
 	if a != nil && sum.IsPaidUser != nil {
@@ -204,6 +212,11 @@ func (c *Client) globalUserResource(a *auth.Auth, soon time.Duration) (remain, t
 	merged := make(map[cycleKey]pick, len(details))
 	cycleFallback := 0
 	for _, d := range details {
+		// 明细也按计量单位过滤：paid/free 端点回的是该码下的包，资源点包同属
+		// WorkBuddy&CodeBuddy，不能只靠 summary 的码收敛（CN 同形态就混在 Accounts 里）。
+		if !isCreditUnit(d.CapacityUnit) {
+			continue
+		}
 		end, fromCycle, ok := packageEndAtEx(d.DeductionEndTime, d.ExpiredTime, d.CycleEndTime)
 		if !ok || !end.After(now) {
 			continue
