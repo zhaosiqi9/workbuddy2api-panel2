@@ -245,6 +245,7 @@ const ctx = {
   renderQueue: (groups, progress, title, desc) => calls.push({ groups, title, desc }),
   $: () => ({ textContent: '', hidden: false, style: {}, querySelector: () => ({ textContent: '' }), addEventListener() {} }),
   esc: s => String(s == null ? '' : s),
+  inFlightCell: s => '<td>' + (s.in_flight || 0) + '</td>',
   ago: () => '刚刚',
   qrowHTML: () => '',
 };
@@ -1418,6 +1419,8 @@ const stubs = {
   formatTokenCount: () => '0', formatLatency: () => '-', formatRate: () => '-',
   accountProxyHTML: () => '',
   $: el,
+  wCell: () => '<td></td>',
+  inFlightCell: s => '<td>' + (s.in_flight || 0) + '</td>',
   setHTML: (node, html) => { node.innerHTML = html; },
 };
 vm.createContext(stubs);
