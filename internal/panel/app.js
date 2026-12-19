@@ -1,6 +1,7 @@
 'use strict';
 /* ── 状态 ─────────────────────────────────────────────────────────── */
 const LS_KEY = 'wb2api.key', LS_THEME = 'wb2api.theme';
+const LS_NAV_COLLAPSED = 'wb2api.navCollapsed';   // 桌面侧栏收起（theme.js 首屏也读它）
 /* 账号备注的本机键（模块级声明放顶部，避开 TDZ）。 */
 const LS_REMARKS = 'wb2api.remarks.v1';
 /* 下拉框记忆（issue #160）的单一键：日志范围、模型排序这类纯 UI 偏好存一份 JSON。
@@ -84,6 +85,63 @@ if (btnNav && navScrim) {
   navScrim.onclick = () => navSet(false);
 }
 addEventListener('keydown', e => { if (e.key === 'Escape') navSet(false); });
+
+/* ── 桌面侧栏收起（≥761px 图标栏） ────────────────────────────────────
+   按钮 #btnNavCollapse 只在桌面显示；≤760px 由 CSS 隐藏、收起类名也被媒体查询隔离，
+   抽屉逻辑（#btnNav / #navScrim）保持原样。收起类挂在 <html> 上，theme.js 在首屏
+   样式解析前就会按 localStorage 恢复，避免刷新时先展开再收起闪一下。 */
+const navCollapseBtn = $('btnNavCollapse');
+const navSigEl = navEl ? navEl.querySelector('.sig') : null;
+function navCollapsed() {
+  return document.documentElement.classList.contains('nav-collapsed');
+}
+function navCollapseLabel(on) {
+  const text = on ? '展开侧栏' : '收起侧栏';
+  if (!navCollapseBtn) return;
+  navCollapseBtn.title = text;
+  navCollapseBtn.setAttribute('aria-label', text);
+  navCollapseBtn.setAttribute('aria-expanded', String(!on));
+}
+function navSigTitle() {
+  if (!navSigEl) return;
+  const state = $('navState') ? $('navState').textContent : '';
+  const ver = $('navVer') ? $('navVer').textContent : '';
+  const redis = $('navRedis') ? $('navRedis').textContent : '';
+  navSigEl.title = [state, ver, redis].filter(Boolean).join(' · ');
+}
+function setNavCollapsed(on, persist = true) {
+  document.documentElement.classList.toggle('nav-collapsed', !!on);
+  navCollapseLabel(!!on);
+  navSigTitle();
+  if (!persist) return;
+  try {
+    if (on) localStorage.setItem(LS_NAV_COLLAPSED, '1');
+    else localStorage.removeItem(LS_NAV_COLLAPSED);
+  } catch (e) { /* 隐私模式：收起状态只留本次会话 */ }
+}
+let navAnimTimer = null;
+function navMarkAnimating() {
+  if (typeof matchMedia !== 'function' || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  document.documentElement.classList.add('nav-animating');
+  if (navAnimTimer) clearTimeout(navAnimTimer);
+  /* 比 CSS 的 .15s 略长一点，保证过渡结束前模糊/渐变保持关闭；连点会重新计时。 */
+  navAnimTimer = setTimeout(() => {
+    document.documentElement.classList.remove('nav-animating');
+    navAnimTimer = null;
+  }, 200);
+}
+if (navCollapseBtn) {
+  navCollapseBtn.onclick = () => {
+    navMarkAnimating();
+    setNavCollapsed(!navCollapsed());
+  };
+}
+/* 首屏类名由 theme.js 先加；这里同步按钮文案与存储兜底（theme.js 缓存/存储异常也一致）。 */
+(function initNavCollapsed() {
+  let stored = false;
+  try { stored = localStorage.getItem(LS_NAV_COLLAPSED) === '1'; } catch (e) { /* 隐私模式 */ }
+  setNavCollapsed(stored || navCollapsed(), false);
+})();
 
 /* ── 请求 ─────────────────────────────────────────────────────────── */
 async function api(path, opts = {}) {
@@ -428,6 +486,25 @@ function rateLimitRowsHtml(rows, now, realm) {
       route + '</div>';
   }).join('') + '</div>';
 }
+
+// 用量单位制：english（k/m/b，默认，与原行为一致）或 zh（万/亿/万亿/亿亿）。
+// 从 localStorage 恢复单位设置（刷新后保持用户选择；隐私模式读不到时回退 english）。
+let tokenUnitStyle = (() => {
+  try {
+    return (typeof localStorage !== 'undefined' && localStorage.getItem('wb2api.tokenUnit') === 'zh') ? 'zh' : 'english';
+  } catch (_) {
+    return 'english';
+  }
+})();
+
+// zhTokenUnits 中文数量级：万 → 亿 → 万亿 → 亿亿（万进）。
+// 刻意不含「百万 / 百亿」：中文里它们是组合词而非独立量级，万进制更自然。
+const zhTokenUnits = [
+  { suffix: '亿亿', base: 1e16 },
+  { suffix: '万亿', base: 1e12 },
+  { suffix: '亿', base: 1e8 },
+  { suffix: '万', base: 1e4 },
+];
 
 function formatTokenCount(tokens) {
   if (tokens == null || tokens === '') return '—';
@@ -1165,6 +1242,7 @@ async function loadOverview(quiet) {
     $('navState').textContent = d.healthy > 0 ? '服务正常' : (d.total ? '无可用账号' : '待添加账号');
     const p = $('navPulse');
     p.className = 'pulse' + (d.healthy > 0 ? '' : (d.total ? ' warn' : ' bad'));
+    if (typeof navSigTitle === 'function') navSigTitle();
     $('accNote').textContent = d.in_flight_full ? d.in_flight_full + ' 个账号在途占满' : '';
     const up = Math.floor(d.uptime_sec);
     $('subMeta').textContent = '运行 ' + (up >= 86400 ? Math.floor(up / 86400) + ' 天 ' : '') + Math.floor(up % 86400 / 3600) + ' 时 ' + Math.floor(up % 3600 / 60) + ' 分';
@@ -1376,7 +1454,7 @@ function toggleTokenUnit() {
   if (typeof lastAccountsList !== 'undefined' && lastAccountsList.length) renderAccounts(lastAccountsList);
   // 用量页可能没渲染过（用户没打开过），renderUsage 内部自行判断数据是否就绪。
   // 传当前缓存重绘（renderUsage 会把入参存回 usageData，传 undefined 会清空数据）。
-  if (typeof usageData !== undefined && usageData && usageData.totals) {
+  if (typeof usageData !== 'undefined' && usageData && usageData.totals) {
     try { renderUsage(usageData); } catch (_) {}
   }
   toast('用量单位已切换为' + (tokenUnitStyle === 'zh' ? '中文数量级（万/亿/万亿）' : '英文缩写（k/m/b）'), 'ok');
@@ -2564,6 +2642,7 @@ const CFG_MAP = {
   balance_window: ['pool', 'balance_window'],
   credit_floor: ['pool', 'credit_floor'], credit_floor_max_rate: ['pool', 'credit_floor_max_rate'],
   prefer_expiring: ['pool', 'prefer_expiring'], expiring_soon: ['pool', 'expiring_soon'],
+  expiring_today_first: ['pool', 'expiring_today_first'],
   soft_rate: ['cooldown', 'soft_rate'], soft_rate_max: ['cooldown', 'soft_rate_max'],
   breaker_cooldown: ['pool', 'breaker_cooldown'], breaker_cooldown_max: ['pool', 'breaker_cooldown_max'],
   idle_weight_per_hour: ['pool', 'idle_weight_per_hour'], idle_weight_max: ['pool', 'idle_weight_max'],
