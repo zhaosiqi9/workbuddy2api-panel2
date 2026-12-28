@@ -730,11 +730,18 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 		// quota     = 可用号的总额度。三者分开写，避免读者猜。
 		"credits": func() map[string]any {
 			available, snapshot, quota, byRealm := h.creditsSummary("")
+			// today_used 今日（本地自然日 00:00 起）实测扣费积分合计，来自
+			// usage.Recorder 的逐请求 usage.credit（与 /panel/api/usage 同口径）。
+			// 与余额趋势表的「今日消耗*」不同：后者靠 30 分钟采样净变化估算，只是
+			// 下界；这里是上游末帧 usage.credit 的实测累计（未观测到 credit 的请求不计）。
+			todayUsed, todayByRealm := h.todayCreditsUsed()
 			return map[string]any{
-				"available": available,
-				"snapshot":  snapshot,
-				"quota":     quota,
-				"by_realm":  byRealm,
+				"available":           available,
+				"snapshot":            snapshot,
+				"quota":               quota,
+				"by_realm":            byRealm,
+				"today_used":          todayUsed,
+				"today_used_by_realm": todayByRealm,
 			}
 		}(),
 		"redis_mode": redisMode,
@@ -835,6 +842,25 @@ func (h *Handler) creditsSummary(realm string) (available, snapshot, quota int64
 		agg["quota"] += st.CreditsTotal
 	}
 	return
+}
+
+// todayCreditsUsed 今日（本地自然日 00:00 起）实测扣费积分合计及分域值。
+// 数据源：usage.Recorder 的逐请求 usage.credit 累计（与 /panel/api/usage 同口径）。
+// 与余额趋势表的「今日消耗*」不同：后者靠 30 分钟采样净变化估算，只 是下界；
+// 这里是上游末帧 usage.credit 的实测累计（未 观测到 credit 的请求不计）。
+func (h *Handler) todayCreditsUsed() (float64, map[string]float64) {
+	byRealm := map[string]float64{}
+	if h.cfg.Usage == nil {
+		return 0, byRealm
+	}
+	now := time.Now()
+	y, m, d := now.Date()
+	start := time.Date(y, m, d, 0, 0, 0, 0, now.Location())
+	snap := h.cfg.Usage.SnapshotWindow(usage.Window{From: start, To: now}, nil, nil)
+	for _, row := range snap.ByRealm {
+		byRealm[row.Key] = row.Credits
+	}
+	return snap.Totals.Credits, byRealm
 }
 
 // dynamicModelsCache 动态模型缓存。
@@ -1870,17 +1896,25 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		stickyModel = "global:" + bareModel
 	}
 	stickyUID := ""
-	// 到期积分优先清仓（硬路由，窗口含今日及未来 N-1 天）：仅当本次确实存在窗口内
-	// 到期候选、选号会走硬路由时才绕过会话粘性；窗口内无候选时会回退普通加权/策略
-	// 路由，粘性照常解析/生效（不再因为开关开启就全程禁用粘性）。请求成功仍照常
-	// Bind（粘性跟随最终成功号），硬路由结束后可直接接回最近暖号。
-	if stickAllowed && h.cfg.Session != nil && bindKey != "" && !h.cfg.Pool.HasExpiringFirstCandidate(curModel, realm) {
+	// 到期积分优先清仓（硬路由，窗口含今日及未来 N-1 天）：
+	//   - bypass=true 且存在硬路由候选：所有请求（含已绑定会话）都绕过粘性；
+	//   - bypass=false 且存在硬路由候选：只有**没有绑定记录的新会话**绕过粘性，
+	//     旧会话继续走原绑定号（保护前缀缓存）；
+	//   - 无硬路由候选：粘性正常解析/生效。
+	// 请求成功仍照常 Bind（粘性跟随最终成功号）。
+	hasExpiringFirst := h.cfg.Pool.HasExpiringFirstCandidate(curModel, realm)
+	bypassExpiringSticky := hasExpiringFirst && h.cfg.Pool.ExpiringFirstBypassSticky()
+	if stickAllowed && h.cfg.Session != nil && bindKey != "" && !bypassExpiringSticky {
 		// 按模型解析：绑定号在**当前模型**被 6004 限额时视为不可用 → 重新分配，
 		// 而不是钉在限额号上反复失败（"限额后换不动号"的正解）。
 		// 用 routeModel 而非 peek.Model（issue #30）：映射后必须按真实模型的
 		// 可用性口径判绑定，别名名不在任何账本里。
-		if uid, ok := h.cfg.Session.ResolveForModel(bindKey, stickyModel); ok {
-			stickyUID = uid
+		// bypass=false + 硬路由存在：没有 binding 的新会话不在这里分配，留给 pickCost
+		// 第一层硬路由选锁定的目标；已有 binding 的旧会话照常解析/保留粘性。
+		if !hasExpiringFirst || h.cfg.Session.HasBindingForModel(bindKey, stickyModel) {
+			if uid, ok := h.cfg.Session.ResolveForModel(bindKey, stickyModel); ok {
+				stickyUID = uid
+			}
 		}
 	}
 	// 降级换模型后按新模型重解析粘性（issue #407）：全池原模型 6004 时上面的
@@ -1901,12 +1935,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		stickyUID = ""
-		// 降级换模型后按新模型判断硬路由候选：新模型上有窗口内到期候选时仍走硬路由，
-		// 不解析粘性；没有时按新模型正常解析粘性（#407）。
-		if h.cfg.Pool.HasExpiringFirstCandidate(curModel, realm) {
+		// 降级换模型后按新模型判断硬路由候选：bypass=true 且有候选时仍走硬路由；
+		// bypass=false 时只有没有 binding 的新会话留给硬路由，旧会话照常解析粘性（#407）。
+		hasExpiring := h.cfg.Pool.HasExpiringFirstCandidate(curModel, realm)
+		if hasExpiring && h.cfg.Pool.ExpiringFirstBypassSticky() {
 			return
 		}
-		if uid, ok := h.cfg.Session.ResolveForModel(bindKey, stickyModelFor(curModel)); ok {
+		sm := stickyModelFor(curModel)
+		if hasExpiring && !h.cfg.Session.HasBindingForModel(bindKey, sm) {
+			return
+		}
+		if uid, ok := h.cfg.Session.ResolveForModel(bindKey, sm); ok {
 			stickyUID = uid
 		}
 	}
@@ -3917,6 +3956,12 @@ func modelQuotaCode(reason string) int {
 // 首帧与末帧几乎同时到）时，total−ttfb 只剩几毫秒，拿它当分母会把几百 token 除成
 // 上万 tok/s 的幻数。这种形态下「生成时长」根本不可测，诚实的分母只有端到端。
 //
+// minGenWindow 只拦住「毫秒级」的那个极端；窗口落在 200ms～几百 ms 的「长 TTFB +
+// 一次回吐」仍会除出幻数（issue #445 实测：TTFB 34.005s、总 34.256s、1554 token →
+// 6191 tok/s，把只有 10 条样本的小时均值拉到 857.5 tok/s）。因此再叠一道可信度守卫：
+// 折算速率高过 maxPlausibleTPS、或 TTFB 超过生成窗口的 maxTTFBGenRatio 倍，都视为
+// 生成窗口不可测，同样退回端到端（与上面同一兜底语义：保留样本、不改 vn 计数）。
+//
 // 用量账本（handler）与控制台流水行（logging.go）都走这一个函数：两处各算一遍时
 // 口径漂移过一次（流水行漏扣 TTFB、与面板数字对不上），共用是防再次分叉的唯一办法。
 func tokensPerSecond(completionTokens int64, total, ttfb time.Duration) (float64, bool) {
@@ -3925,7 +3970,11 @@ func tokensPerSecond(completionTokens int64, total, ttfb time.Duration) (float64
 	}
 	gen := total
 	if g := total - ttfb; g >= minGenWindow {
-		gen = g
+		rate := float64(completionTokens) / g.Seconds()
+		// 可信度守卫（issue #445）：速率或 TTFB/生成窗口比超出合理范围 → 窗口不可测。
+		if ttfb <= maxTTFBGenRatio*g && rate <= maxPlausibleTPS {
+			gen = g
+		}
 	}
 	return float64(completionTokens) / gen.Seconds(), true
 }
@@ -3935,6 +3984,20 @@ func tokensPerSecond(completionTokens int64, total, ttfb time.Duration) (float64
 // 末帧通常铺满剩余窗口，200ms 远低于正常生成时长，不影响真实快速输出（缓存命中后的
 // 爆发）被如实报告。
 const minGenWindow = 200 * time.Millisecond
+
+// 生成窗口可信度上限（issue #445）。
+//
+// maxPlausibleTPS：单次响应能报出的合理速率上限（tok/s）。实测正常样本峰顶约
+// 500 tok/s（12-26 18:39，4503ms 生成 2268 token）；攒批回吐的伪速率都在 850+，
+// 600 给真实提速留了余量，又能兜住「TTFB 不算太离谱、但窗口仍太短」的样本。
+//
+// maxTTFBGenRatio：TTFB 超过生成窗口的这个倍数时，说明首帧等了太久、剩下那截
+// 窗口不代表真实生成段（攒批样本多为 10~200 倍）。20 倍以内不动——短回答
+// （如 10 token / TTFB 4.8s / 窗口 372ms，比值 12.9）应保留原读数。
+const (
+	maxPlausibleTPS = 600.0
+	maxTTFBGenRatio = 20
+)
 
 // promptTooLongMessage 11115 透传 message：上游 body 原文（含真实 token 数/
 // 上限值/requestId，客户端自行排查）；空 body 兜底为可读分类短文案（不编造原文）。
