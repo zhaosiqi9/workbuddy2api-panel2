@@ -32,6 +32,14 @@ WorkBuddy 5.13.x 桌面端在登录、刷新、对话等第一方请求都带 `X
   路径转成 `Z:\...`；子进程 stdout/stderr 落临时文件（规避 wineserver 管道阻塞）。
 - SDK 目录兼容两种客户端布局：带 `index.cjs` 的垫片目录，或只有
   `build/Release/turing_sdk.node` 的国内客户端目录（社区实测缺 `index.cjs`）。
+- 启动子进程前，SDK 根目录与 `build/Release` 两处的 `turing-sdk-variant.json`
+  若存在都必须有效且为 `domestic`；非国内版、冲突或损坏时直接拒绝加载。
+- 官方 SDK 的异步完成回调挂在宿主 UI 循环上：macOS 需要推动 `CFRunLoop`，
+  Windows 需要推动 Win32 消息队列。供给器会在临时目录按需编译一份极小的
+  N-API 消息泵（macOS 用 `clang`，Windows 用 `cl` / `clang-cl`，Wine 下用
+  `x86_64-w64-mingw32-gcc`）；没有对应编译器时退回直连 SDK。令牌写出后
+  原子落地到临时文件，即使 Wine 子进程析构异常退出也能取回；Windows 原生
+  子进程只继承必需的系统变量，不把面板宿主凭据透传给 SDK。
 - 状态：`GET /panel/api/device_token` 的 `auto` 块给出是否启用、上次尝试/成功时间、
   下次尝试时间与最近错误（不含令牌正文）；此模式下全局状态 `mode/source` 为 `auto`。
 - 内置供给器产生的是**本机单一设备令牌**，优先级同全局推送（低于按号推送和
@@ -87,6 +95,31 @@ node scripts/device-token/generate.cjs --sdk <sdk> --out <file> \
      --push http://127.0.0.1:7863 --api-key <key>
    ```
    `wb-device-token.timer`：`OnBootSec=15s`、`OnUnitActiveSec=180s`、`Unit=wb-device-token.service`。
+
+#### macOS 官方客户端（Inspector 示例）
+
+macOS 主机上有另一种不依赖 Wine / 解包 SDK 的方式：`generate-macos-inspector.cjs`
+从**正在运行的官方 WorkBuddy.app 主进程**已加载的 `main/turing-sdk.js` 调用
+`fetchDeviceToken()`，取得一枚原生 `v3:` 令牌。需要 macOS、官方 WorkBuddy 正在运行、
+Node.js 22+（内置 WebSocket/fetch）。
+
+```bash
+# 与 generate.cjs 相同的 --out / --push / --uid / --ttl 用法
+node scripts/device-token/generate-macos-inspector.cjs --out /tmp/device-token.txt
+node scripts/device-token/generate-macos-inspector.cjs \
+  --push http://127.0.0.1:7863 --api-key <面板api_key> --uid <uid> --ttl 600
+```
+
+脚本先探测 `127.0.0.1:9229/json/list`；没有 Inspector 时会找到正在运行的官方 WorkBuddy
+主进程并向它发送 `SIGUSR1`，打开只监听回环的 Node Inspector，再通过 CDP 读取主进程里
+已加载的 Turing SDK 服务。可选 `--app <WorkBuddy.app 路径>` 与 `--timeout-ms 15000`；
+只输出令牌长度，不打印令牌正文。多号场景按 uid 分别调用（每次调用生成不同令牌），
+再推送到 `/panel/api/accounts/<uid>/device_token`；网关在另一台 Linux 机器时直接用
+`--push` 即可。令牌不落盘、不入日志；不要把 9229 暴露到公网，不要提交令牌原文。
+
+注意：`SIGUSR1` 打开的调试端口在脚本退出后**不会自动关闭**（Node 无法从外部撤销），
+9229 在官方客户端重启前一直开着——它只监听回环，但本机任意进程都能借它执行官方客户端
+主进程里的代码（主进程持有账号令牌）。取完令牌建议尽快重启官方 WorkBuddy 关掉端口。
 
 #### Docker / NAS（外部供给器写文件时）
 
