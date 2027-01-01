@@ -886,13 +886,13 @@ function renderAccounts(list) {
     // 企业版不限量：上游 limitNum == -1，网关以 credits_total=-1 透出（见 upstream
     // enterpriseUnlimitedTotal）。此时剩余额度不参与展示，直接标「不限」。
     const unlimited = s.credits_total === -1;
-    // 每日预算（pool.daily_credit_limit）：启用时行内看到「今日已用/上限」，满额号用
-    // 警示色标出来——网关已经不给它派单了，状态列还写「可用」会让人以为池子没毛病。
     const dayLimit = Number(s.daily_credit_limit) || 0;
     const daySpent = Number(s.daily_credit_spent) || 0;
     const dayCapped = s.daily_credit_capped === true;
-    if (dayCapped) {
-      tag += '<span class="tag bad" style="margin-left:6px" title="今日已满额，网关已停止给它派单，次日 0 点（北京时间）恢复">今日额度已满</span>';
+    if (dayCapped && s.daily_credit_exempt_free) {
+      tag += '<span class="tag warn" style="margin-left:6px" title="免费模型除外 · 北京时间 0 点重置">付费预算已满</span>';
+    } else if (dayCapped) {
+      tag += '<span class="tag bad" style="margin-left:6px" title="北京时间 0 点重置">今日额度已满</span>';
     }
     const cred = unlimited ? '不限'
       : (s.credits == null ? '—' : Number(s.credits).toLocaleString('zh-CN'));
@@ -2245,11 +2245,12 @@ $('btnModels').onclick = () => loadModels(true);
 let logCh = 'all';
 // 运行日志的增量拉取状态（perf）：logRows 是本地窗口，logSeq 是下次增量的起点。
 // 常态每 5 秒只传新增行，不再每轮重拉 500 行（~90KB）并重建整块 DOM。
-// LOG_ROWS_MAX 与服务端环形缓冲同量级（500）——本地窗口不必更大。
+// LOG_ROWS_MAX 与服务端 logstore 回填窗口同量级（回填上限 3000 条，实测一次
+// /panel/api/logs 可返回 1000+ 行）；500 会把重启回填和 5 分钟内的日志截掉一半。
 let logRows = [];
 let logSeq = 0;
 let logCursorAt = null;
-const LOG_ROWS_MAX = 500;
+const LOG_ROWS_MAX = 1000;
 // 增量游标最长有效期：超过则改全量拉（服务端环形缓冲只有 500 行，久了会淘汰
 // 中间旧行，增量就拿不到「完整的一段」）。
 const LOG_CURSOR_MAX_AGE_MS = 5 * 60 * 1000;
@@ -8384,8 +8385,10 @@ function mrStatusCell(s) {
   } else {
     tag = '<span class="tag ok">可用</span>';
   }
-  if (s.daily_credit_capped) {
-    tag += '<span class="tag bad" style="margin-left:6px" title="今日已满额，网关已停止给它派单，次日 0 点（北京时间）恢复">今日额度已满</span>';
+  if (s.daily_credit_capped && s.daily_credit_exempt_free) {
+    tag += '<span class="tag warn" style="margin-left:6px" title="免费模型除外 · 北京时间 0 点重置">付费预算已满</span>';
+  } else if (s.daily_credit_capped) {
+    tag += '<span class="tag bad" style="margin-left:6px" title="北京时间 0 点重置">今日额度已满</span>';
   }
   // 禁用原因两行：类别+时长（谁来处置、多久了）/ 原始 reason —— 与账号池页同款。
   const dk = s.disabled ? disabledKind(s.reason) : null;

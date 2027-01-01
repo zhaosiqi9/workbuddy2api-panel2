@@ -40,6 +40,15 @@ type Config struct {
 	// [::1]:53，所有域名解析直接失败；本地 DNS 被污染时也可借此直连可信解析器。
 	DNSServers []string `json:"dns_servers,omitempty"`
 
+	// InboundChatLimit 可选入站 /v1/chat/completions 限流：令牌桶 + 在途并发闸。
+	// per_min/burst/max_concurrent 全为 0 时关闭（默认）；超限回 429 + Retry-After，
+	// 保护健康号不被单一高并发客户端打到上游风控。热重载即时生效。
+	InboundChatLimit struct {
+		PerMin        int `json:"per_min"`
+		Burst         int `json:"burst"`
+		MaxConcurrent int `json:"max_concurrent"`
+	} `json:"inbound_chat_limit,omitempty"`
+
 	Panel struct {
 		// Path 面板对外访问路径（x-ui 风格隐藏入口）：只改外层挂载前缀，面板内部
 		// 路由仍是 /panel/*。缺省 "/panel"；改了需重启。鉴权不变，隐藏不等于凭据。
@@ -676,12 +685,9 @@ type Config struct {
 		// 避免一个号烧到 6004 限额而同期其他号闲置。与快过期加权/闲置补偿叠加。
 		// 软降权：积分保底、账号优先级、账号占比这些硬语义不受影响。
 		BalanceWindow string `json:"balance_window"`
-		// DailyCreditLimit 每账号每日积分预算：单账号当日累计实扣 usage.credit（跨模型
-		// 求和）达到该值后不再被选号，粘性路径同样拒绝（handler 解绑后走普通轮换），
-		// 次日 0 点（CST，见 internal/cst）自动恢复。0 = 关闭（默认，行为与引入前一致）。
-		// 与 budget.daily_credit_limit 的分工：那是整池闸，这是单账号闸；两者都开时
-		// 谁先到顶谁生效。float64：上游 credit 是小数，10 次 0.1 级扣费要能累加。
-		DailyCreditLimit float64 `json:"daily_credit_limit"`
+		// Per account, reset at midnight UTC+8. Zero disables the limit.
+		DailyCreditLimit      float64 `json:"daily_credit_limit"`
+		DailyCreditExemptFree bool    `json:"daily_credit_exempt_free"`
 		// ReserveCredits 保留积分阈值：余额已知且 <= 该值的账号停止接单（仍在池中、
 		// 照常跑定时任务，充值后自动恢复）。上游余额耗尽会发提醒短信，设阈值即避免
 		// 被用到 0。未配置（键缺席）→ 默认 10；显式写 0 = 关闭；从未查到余额的账号不受影响。
